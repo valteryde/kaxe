@@ -163,3 +163,30 @@ QQ plot
 
     .. image:: /_static/qqplot.png
         :width: 600 px
+
+
+Sankey chart
+------------
+
+Directed flow diagram with automatic DAG column layering, crossing reduction, and smooth cubic Bézier ribbons across PNG, SVG, and PDF.
+
+.. code-block:: python
+
+   import kaxe
+
+   chart = kaxe.Sankey()
+   chart.add("Coal", "Electricity", 40)
+   chart.add("Gas", "Electricity", 30)
+   chart.add("Solar", "Electricity", 20)
+   chart.add("Electricity", "Industry", 50)
+   chart.add("Electricity", "Homes", 30)
+   chart.add("Electricity", "Losses", 10)
+   chart.title("Energy Flow")
+   chart.save("sankey.png")
+
+.. autoclass:: kaxe.Sankey
+    :show-inheritance:
+    :members:
+
+    .. image:: /_static/sankey.png
+        :width: 600 px

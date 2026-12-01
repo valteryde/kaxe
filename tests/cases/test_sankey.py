@@ -1,0 +1,318 @@
+"""
+Tests for Sankey chart layout, styling, vector Path rendering, PNG/SVG/PDF export, and Grid integration.
+"""
+
+from __future__ import annotations
+
+import sys
+import xml.etree.ElementTree as ET
+from io import BytesIO
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import kaxe
+from kaxe.core import shapes
+from kaxe.core.svg import parse_svg_root
+from kaxe.core.svg_pdf import _PdfBuilder
+from runner import idempotent, sanity, smoke, unit
+
+try:
+    import reportlab  # noqa: F401
+except ImportError:
+    reportlab = None
+
+
+def _new_sankey(*args, **kwargs) -> kaxe.Sankey:
+    chart = kaxe.Sankey(*args, **kwargs)
+    chart.showProgressBar = False
+    chart.printDebugInfo = False
+    return chart
+
+
+@smoke()
+@sanity()
+@idempotent()
+def test_sankey_chart():
+    """Multi-stage Sankey diagram with stage headers and formatted values."""
+    chart = _new_sankey()
+    chart.add("Coal", "Power", 40)
+    chart.add("Gas", "Power", 25)
+    chart.add("Gas", "Heating", 15)
+    chart.add("Solar", "Power", 20)
+    chart.add("Power", "Industry", 50)
+    chart.add("Power", "Homes", 30)
+    chart.add("Power", "Losses", 5)
+    chart.add("Heating", "Homes", 15)
+    chart.title("Energy Balance", stages=["Primary", "Conversion", "Sector"])
+    chart.style(showValues=True)
+    return chart
+
+
+@smoke()
+@sanity()
+def test_sankey_inside_labels_and_legends():
+    """Sankey with inside labels, node outlines, custom colors, and legend."""
+    chart = _new_sankey(
+        [
+            ("Input A", "Mix", 30, {"legend": "Stream A", "color": "#E69F00"}),
+            ("Input B", "Mix", 20, {"legend": "Stream B", "color": "#0072B2"}),
+            ("Mix", "Product", 42),
+            ("Mix", "Waste", 8),
+        ]
+    )
+    chart.node("Mix", color="#222222", label="Reactor")
+    chart.style(
+        nodeWidth=320,
+        nodeOutlineWidth=3,
+        labelPosition="inside",
+        showValues=True,
+        showLinkValues=True,
+    )
+    chart.title("Process Flow")
+    return chart
+
+
+@unit()
+def test_sankey_top_level_export_and_project_guard():
+    assert hasattr(kaxe, "Sankey")
+    assert hasattr(kaxe.chart, "Sankey")
+    chart = _new_sankey()
+    chart.add("A", "B", 10)
+    try:
+        kaxe.save_project(chart, BytesIO())
+        assert False, "expected NotImplementedError"
+    except NotImplementedError as exc:
+        assert "Sankey" in str(exc)
+
+
+@unit()
+def test_sankey_validation_rejects_cycles_self_loops_and_bad_values():
+    chart = _new_sankey()
+    for bad in (-1, float("nan"), float("inf"), True, "10"):
+        try:
+            chart.add("A", "B", bad)
+            assert False, f"expected ValueError for {bad!r}"
+        except ValueError:
+            pass
+
+    try:
+        chart.add("A", "A", 5)
+        assert False, "expected ValueError for self-loop"
+    except ValueError:
+        pass
+
+    cyclic = _new_sankey([("A", "B", 10), ("B", "C", 10), ("C", "A", 5)])
+    try:
+        cyclic.__bake__()
+        assert False, "expected ValueError for cyclic graph"
+    except ValueError as exc:
+        assert "cycle" in str(exc).lower()
+
+    pinned_conflict = _new_sankey([("A", "B", 10)])
+    pinned_conflict.node("A", layer=2)
+    pinned_conflict.node("B", layer=1)
+    try:
+        pinned_conflict.__bake__()
+        assert False, "expected ValueError for pinned layer conflict"
+    except ValueError as exc:
+        assert "layer" in str(exc).lower()
+
+
+@unit()
+def test_sankey_layer_alignment_modes():
+    # Diamond with a short branch A -> Sink to test justify vs left vs right
+    def _build(align):
+        c = _new_sankey(align=align)
+        c.add("Start", "Mid1", 10)
+        c.add("Mid1", "Mid2", 10)
+        c.add("Mid2", "End", 10)
+        c.add("Start", "ShortSink", 5)
+        return c._resolve_layout()
+
+    justify = _build("justify")
+    left = _build("left")
+    right = _build("right")
+
+    assert justify["max_layer"] == 3
+    assert justify["node_boxes"]["ShortSink"]["col"] == 3
+    assert left["node_boxes"]["ShortSink"]["col"] == 1
+    assert right["node_boxes"]["ShortSink"]["col"] == 3
+
+
+@unit()
+def test_sankey_crossing_reduction_and_explicit_order():
+    # In insertion order: col 0 is [A, B], col 1 is [C, D], with A->D and B->C (crosses).
+    # Auto sort should reorder col 1 so D aligns with A above C (or B above A).
+    auto_chart = _new_sankey(sort="auto")
+    auto_chart.add("A", "D", 20)
+    auto_chart.add("B", "C", 20)
+    layout_auto = auto_chart._resolve_layout()
+    a_cy = layout_auto["node_boxes"]["A"]["cy"]
+    b_cy = layout_auto["node_boxes"]["B"]["cy"]
+    c_cy = layout_auto["node_boxes"]["C"]["cy"]
+    d_cy = layout_auto["node_boxes"]["D"]["cy"]
+    assert (a_cy - b_cy) * (d_cy - c_cy) > 0, "auto sort should remove 2x2 crossing"
+
+    # Explicit sort="input" preserves insertion order in columns
+    input_chart = _new_sankey(sort="input")
+    input_chart.add("A", "C", 10)
+    input_chart.add("A", "D", 30)
+    layout_in = input_chart._resolve_layout()
+    assert layout_in["columns"][1] == ["C", "D"]
+
+    # Explicit node(order=...) overrides descending/input
+    pinned = _new_sankey(sort="descending")
+    pinned.add("A", "Small", 5)
+    pinned.add("A", "Large", 50)
+    pinned.node("Small", order=0)
+    pinned.node("Large", order=1)
+    assert pinned._resolve_layout()["columns"][1] == ["Small", "Large"]
+
+
+@unit()
+def test_sankey_non_conserving_and_edge_cases():
+    # Empty chart bakes cleanly
+    empty = _new_sankey()
+    empty.title("Empty Sankey")
+    img_empty = empty.__pillowPaint__() if empty.__bake__() or True else None
+    assert img_empty.size[0] > 0 and img_empty.size[1] > 0
+
+    # Zero-value link & non-conserving node (inflow != outflow) stay within node bounds
+    chart = _new_sankey()
+    chart.add("Src", "Hub", 60)
+    chart.add("Hub", "Out1", 20)
+    chart.add("Hub", "Out2", 10)
+    chart.add("Hub", "ZeroOut", 0)
+    layout = chart._resolve_layout()
+    hub = layout["node_boxes"]["Hub"]
+    for idx in (1, 2):
+        port = layout["link_ports"][idx]
+        assert hub["y0"] - 1e-6 <= port["y0_bot"] <= port["y0_top"] <= hub["y1"] + 1e-6
+    chart.__bake__()
+    assert chart.__pillowPaint__().size[0] > 0
+
+
+@unit()
+def test_sankey_idempotent_rebake_and_themes():
+    chart = _new_sankey([("A", "B", 10), ("B", "C", 6), ("B", "D", 4)])
+    chart.theme(kaxe.Themes.A4Mini)
+    chart.adjust(0.6)
+
+    buf1 = BytesIO()
+    chart.save(buf1, format="png")
+
+    # Simulate Grid reset and re-bake
+    chart.padding = [0, 0, 0, 0]
+    chart.resetAllPushed()
+    chart.shapes = []
+    chart.__included__ = []
+    chart.__baked__ = False
+    chart.__bakedImage__ = False
+
+    buf2 = BytesIO()
+    chart.save(buf2, format="png")
+    assert buf1.getvalue() == buf2.getvalue()
+
+
+@unit()
+def test_sankey_svg_and_pdf_vectors():
+    chart = _new_sankey([("Coal", "Grid", 30), ("Wind", "Grid", 20), ("Grid", "City", 50)])
+    chart.title("Vector Sankey", stages=["Supply", "Network", "Use"])
+    chart.style(linkColorMode="target", showValues=True, valueFormat="{:.0f} MW")
+
+    svg_buf = BytesIO()
+    chart.save(svg_buf, format="svg")
+    svg_text = svg_buf.getvalue().decode("utf-8")
+    root = parse_svg_root(svg_text)
+
+    paths = [el.attrib.get("d", "") for el in root.iter() if el.tag.endswith("path")]
+    rects = [el for el in root.iter() if el.tag.endswith("rect")]
+    assert len(paths) == 3
+    assert all("C " in d and "Z" in d for d in paths)
+    assert len(rects) >= 4  # background + 4 nodes
+
+    if reportlab is not None:
+        from reportlab.graphics.shapes import Path as RlPath
+
+        builder = _PdfBuilder(int(root.attrib["width"]), int(root.attrib["height"]))
+        drawing = builder.build(list(root))
+        rl_paths = [c for c in drawing.contents if isinstance(c, RlPath)]
+        assert len(rl_paths) == 3
+        assert all(2 in p.operators for p in rl_paths), "expected ReportLab curveTo (2) in Sankey ribbons"
+
+        pdf_buf = BytesIO()
+        chart.save(pdf_buf, format="pdf")
+        pdf_data = pdf_buf.getvalue()
+        assert pdf_data.startswith(b"%PDF")
+        assert len(pdf_data) > 1000
+
+
+@unit()
+def test_sankey_grid_integration_png_svg_pdf():
+    s1 = _new_sankey([("A", "B", 20), ("B", "C", 20)])
+    s1.title("Flow 1")
+    s2 = _new_sankey([("X", "Z", 15), ("Y", "Z", 25)])
+    s2.title("Flow 2")
+
+    grid = kaxe.Grid()
+    grid.style(width=1600, height=700)
+    grid.showProgressBar = False
+    grid.printDebugInfo = False
+    grid.addRow(s1, s2)
+
+    png_buf = BytesIO()
+    grid.save(png_buf, format="png")
+    assert png_buf.getvalue().startswith(b"\x89PNG")
+
+    svg_buf = BytesIO()
+    grid.save(svg_buf, format="svg")
+    root = parse_svg_root(svg_buf.getvalue().decode("utf-8"))
+    paths = [el for el in root.iter() if el.tag.endswith("path")]
+    assert len(paths) == 4
+
+    if reportlab is not None:
+        pdf_buf = BytesIO()
+        grid.save(pdf_buf, format="pdf")
+        assert pdf_buf.getvalue().startswith(b"%PDF")
+
+
+@unit()
+def test_path_shape_pillow_buffer_crop_push_and_svg():
+    cmds = [
+        ("M", 10.0, 10.0),
+        ("C", 25.0, 10.0, 35.0, 40.0, 50.0, 40.0),
+        ("L", 50.0, 25.0),
+        ("C", 35.0, 25.0, 25.0, 5.0, 10.0, 5.0),
+        ("Z",),
+    ]
+    color = (30, 140, 210, 160)
+    p_buf = shapes.Path(cmds, color=color)
+    p_crop = shapes.Path(cmds, color=color)
+
+    w, h = 70, 60
+    buf = np.empty((h, w, 4), dtype=np.uint8)
+    buf[:, :] = (245, 245, 245, 255)
+    surf_buf = Image.frombuffer("RGBA", (w, h), buf, "raw", "RGBA", 0, 1)
+    surf_buf.readonly = 0
+    surf_buf._kaxe_buf = buf
+
+    surf_crop = Image.new("RGBA", (w, h), (245, 245, 245, 255))
+
+    p_buf.drawPillow(surf_buf)
+    p_crop.drawPillow(surf_crop)
+    assert np.array_equal(np.asarray(surf_buf), np.asarray(surf_crop))
+    assert not np.all(np.asarray(surf_buf) == np.array((245, 245, 245, 255), dtype=np.uint8))
+
+    # push() shifts offset in both Pillow and SVG
+    p_buf.push(5, 3)
+    assert p_buf.offset == [5.0, 3.0]
+    from kaxe.core.svg import SvgDocument
+
+    doc = SvgDocument((w, h))
+    p_buf.drawSvg(doc)
+    xml = doc.serialize()
+    assert "M 15.0," in xml and "C " in xml

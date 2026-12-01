@@ -22,6 +22,7 @@ _UNSUPPORTED_KINDS = frozenset({
     "Pie",
     "DoubleAxisPlot",
     "QQPlot",
+    "Sankey",
 })
 
 

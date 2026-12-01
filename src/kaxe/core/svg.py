@@ -313,6 +313,55 @@ class SvgDocument:
             attribs["opacity"] = str(opacity)
         self.add_element("path", attribs)
 
+    def add_path(
+        self,
+        commands: list[tuple],
+        color: Optional[tuple],
+        *,
+        stroke_color: Optional[tuple] = None,
+        stroke_width: float = 0,
+    ) -> None:
+        """Add an arbitrary vector ``<path>`` with ``M``, ``L``, ``C``, ``Z`` commands in kaxe y-up coords."""
+        if not commands:
+            return
+        parts: list[str] = []
+        for cmd in commands:
+            op = cmd[0].upper()
+            if op in ("M", "L"):
+                parts.append(f"{op} {round(cmd[1], 3)},{round(self.flip_y(cmd[2]), 3)}")
+            elif op == "C":
+                parts.append(
+                    f"C {round(cmd[1], 3)},{round(self.flip_y(cmd[2]), 3)} "
+                    f"{round(cmd[3], 3)},{round(self.flip_y(cmd[4]), 3)} "
+                    f"{round(cmd[5], 3)},{round(self.flip_y(cmd[6]), 3)}"
+                )
+            elif op == "Z":
+                parts.append("Z")
+        if not parts:
+            return
+
+        attribs: dict[str, str] = {"d": " ".join(parts)}
+        has_stroke = stroke_color is not None and stroke_width > 0
+        if color is not None:
+            fill, fill_opacity = rgba_to_svg(color)
+            attribs["fill"] = fill
+            if fill_opacity is not None:
+                if has_stroke:
+                    attribs["fill-opacity"] = str(fill_opacity)
+                else:
+                    attribs["opacity"] = str(fill_opacity)
+        else:
+            attribs["fill"] = "none"
+
+        if has_stroke:
+            stroke, stroke_opacity = rgba_to_svg(stroke_color)
+            attribs["stroke"] = stroke
+            attribs["stroke-width"] = str(stroke_width)
+            if stroke_opacity is not None:
+                attribs["stroke-opacity"] = str(stroke_opacity)
+
+        self.add_element("path", attribs)
+
     def add_image(
         self,
         img: Image.Image,

@@ -27,7 +27,7 @@ _OTF_TTF_CACHE: dict[str, bytes] = {}
 _TRANSFORM_RE = re.compile(
     r"(translate|rotate|matrix)\s*\(([^)]*)\)"
 )
-_PATH_CMD_RE = re.compile(r"([MLAZ])\s*([^MLAZ]*)", re.IGNORECASE)
+_PATH_CMD_RE = re.compile(r"([MLCAZ])\s*([^MLCAZ]*)", re.IGNORECASE)
 
 
 def _require_reportlab():
@@ -473,8 +473,19 @@ class _PdfBuilder:
         if tag == "path":
             path = self._parse_path(_attr(el, "d"), matrix, local=local)
             if path is not None:
-                path.fillColor = _rl_color(_attr(el, "fill"), opacity)
-                path.strokeColor = None
+                fill_attr = _attr(el, "fill")
+                fill_opacity = _attr(el, "fill-opacity") or opacity
+                if fill_attr == "none":
+                    path.fillColor = None
+                else:
+                    path.fillColor = _rl_color(fill_attr, fill_opacity)
+                stroke_attr = _attr(el, "stroke")
+                if stroke_attr and stroke_attr != "none":
+                    stroke_opacity = _attr(el, "stroke-opacity") or opacity
+                    path.strokeColor = _rl_color(stroke_attr, stroke_opacity)
+                    path.strokeWidth = _parse_float(_attr(el, "stroke-width"), 1.0)
+                else:
+                    path.strokeColor = None
                 self._add(path)
             return
 
@@ -601,10 +612,22 @@ class _PdfBuilder:
                 subpath_start_x, subpath_start_y = current_x, current_y
                 x, y = self._to_rl(matrix, current_x, current_y, local=local)
                 path.moveTo(x, y)
+                for i in range(2, len(nums) - 1, 2):
+                    current_x, current_y = nums[i], nums[i + 1]
+                    x, y = self._to_rl(matrix, current_x, current_y, local=local)
+                    path.lineTo(x, y)
             elif cmd == "L" and len(nums) >= 2:
-                current_x, current_y = nums[0], nums[1]
-                x, y = self._to_rl(matrix, current_x, current_y, local=local)
-                path.lineTo(x, y)
+                for i in range(0, len(nums) - 1, 2):
+                    current_x, current_y = nums[i], nums[i + 1]
+                    x, y = self._to_rl(matrix, current_x, current_y, local=local)
+                    path.lineTo(x, y)
+            elif cmd == "C" and len(nums) >= 6:
+                for i in range(0, len(nums) - 5, 6):
+                    x1, y1 = self._to_rl(matrix, nums[i], nums[i + 1], local=local)
+                    x2, y2 = self._to_rl(matrix, nums[i + 2], nums[i + 3], local=local)
+                    current_x, current_y = nums[i + 4], nums[i + 5]
+                    x3, y3 = self._to_rl(matrix, current_x, current_y, local=local)
+                    path.curveTo(x1, y1, x2, y2, x3, y3)
             elif cmd == "A" and len(nums) >= 7:
                 rx, ry, _, large_arc, sweep, end_x, end_y = nums[:7]
                 start_x, start_y = current_x, current_y

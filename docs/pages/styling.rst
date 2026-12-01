@@ -83,6 +83,16 @@ Plot-specific styles
 * ``phaseshift`` — rotation offset in degrees
 * ``gap`` — gap between slices
 
+**Sankey charts** (:class:`kaxe.Sankey`):
+
+* ``nodeWidth``, ``nodeGap`` — node bar width and vertical gap between nodes
+* ``nodeOutlineWidth``, ``nodeOutlineColor`` — optional node outline border
+* ``linkAlpha``, ``linkColorMode`` (``"source"``, ``"target"``, ``"fixed"``), ``linkColor`` — ribbon coloring and transparency
+* ``curvature`` — cubic Bézier handle tension in ``[0, 1]`` (default ``0.5``)
+* ``labelGap``, ``labelPosition`` (``"auto"``, ``"outside"``, ``"inside"``, ``"left"``, ``"right"``) — node label placement
+* ``showValues``, ``showLinkValues``, ``valueFormat`` — display formatted node totals or flow values
+* ``nodeAlign`` (``"justify"``, ``"left"``, ``"right"``), ``nodeSort`` (``"auto"``, ``"input"``, ``"descending"``) — layout alignment and column ordering
+
 Marker and axis styles
 ----------------------
 

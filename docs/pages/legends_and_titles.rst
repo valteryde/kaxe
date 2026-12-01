@@ -114,6 +114,15 @@ Overlay points on a box row (separate legend entry per overlay):
                  symbol=kaxe.symbol.CROSS, legend="high")
    chart.legends("full group")
 
+**Sankey** — chart title, optional stage headers, and optional flow legends:
+
+.. code-block:: python
+
+   chart = kaxe.Sankey()
+   chart.add("Solar", "Grid", 20, legend="Renewable")
+   chart.add("Grid", "Homes", 20)
+   chart.title("Power Flow", stages=["Generation", "Distribution", "Demand"])
+
 Grid legends
 ------------
 

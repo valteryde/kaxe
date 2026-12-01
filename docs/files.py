@@ -136,6 +136,17 @@ def createAllDocImages():
     chart = kaxe.QQPlot(np.random.normal(100, 50, 500))
     chart.save(j('qqplot'))
 
+    sankey = kaxe.Sankey()
+    sankey.add("Coal", "Electricity", 40)
+    sankey.add("Gas", "Electricity", 30)
+    sankey.add("Solar", "Electricity", 20)
+    sankey.add("Electricity", "Industry", 50)
+    sankey.add("Electricity", "Homes", 30)
+    sankey.add("Electricity", "Losses", 10)
+    sankey.title("Energy Flow")
+    sankey.style(showValues=True)
+    sankey.save(j('sankey'))
+
     create2DWithObject(kaxe.Points2D([0,1,2,3,4], [0,1,2,3,4], size=20), 'points2d')
     create2DWithObject(kaxe.Function2D(lambda x: x/2-0.5), 'function2d')
     create2DWithObject(kaxe.Arrow((0,1), (3,-5)), 'arrow')

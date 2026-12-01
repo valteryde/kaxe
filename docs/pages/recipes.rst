@@ -245,6 +245,24 @@ QQ plot
    qq = kaxe.QQPlot(data)
    qq.save("qq.png")
 
+Sankey diagram
+--------------
+
+.. code-block:: python
+
+   import kaxe
+
+   chart = kaxe.Sankey()
+   chart.add("Coal", "Electricity", 40)
+   chart.add("Gas", "Electricity", 30)
+   chart.add("Solar", "Electricity", 20)
+   chart.add("Electricity", "Industry", 50)
+   chart.add("Electricity", "Homes", 30)
+   chart.add("Electricity", "Losses", 10)
+   chart.title("Energy Flow")
+   chart.style(showValues=True)
+   chart.save("sankey.png")
+
 LaTeX-ready export
 ------------------
 

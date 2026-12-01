@@ -130,6 +130,7 @@ Charts are standalone windows — they are not added to a :class:`kaxe.Plot`.
 * :class:`kaxe.GroupBar`
 * :class:`kaxe.BoxPlot` — box-and-whisker chart (not the same as :class:`kaxe.BoxedPlot`)
 * :class:`kaxe.QQPlot`
+* :class:`kaxe.Sankey` — directed flow diagram
 
 See :doc:`charts` for per-chart usage and the full API.
 
@@ -157,7 +158,7 @@ API quick reference
    * - Plot windows
      - :class:`kaxe.Plot`, :class:`kaxe.BoxedPlot`, :class:`kaxe.PolarPlot`, :class:`kaxe.LogPlot`, :class:`kaxe.Grid`, :class:`kaxe.Plot3D`
    * - Charts
-     - :class:`kaxe.Pie`, :class:`kaxe.Bar`, :class:`kaxe.GroupBar`, :class:`kaxe.BoxPlot`, :class:`kaxe.QQPlot`
+     - :class:`kaxe.Pie`, :class:`kaxe.Bar`, :class:`kaxe.GroupBar`, :class:`kaxe.BoxPlot`, :class:`kaxe.QQPlot`, :class:`kaxe.Sankey`
    * - Smart objects
      - :class:`kaxe.Function`, :class:`kaxe.Points`, :class:`kaxe.Arrow`, :class:`kaxe.ParametricEquation`
    * - Window methods

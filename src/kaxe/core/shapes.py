@@ -3,11 +3,12 @@
 # https://pypi.org/project/drawsvg/
 
 from random import randint
+import math
 from PIL import Image, ImageDraw
 from .styles import *
 from .helper import *
 from .color import to_rgba
-from .line import drawLineOnPillowImage
+from .line import blendAlphaMask, drawLineOnPillowImage
 from .svg import SvgDocument
 import os
 import numpy as np
@@ -649,6 +650,187 @@ class Arc(Shape):
         )
 
 
+class Path(Shape):
+    """Filled vector path supporting ``M``, ``L``, ``C``, and ``Z`` commands in kaxe y-up coordinates."""
+
+    def __init__(
+        self,
+        commands: list,
+        color: tuple = BLACK,
+        batch: Batch = None,
+        *,
+        strokeColor: tuple = None,
+        strokeWidth: float = 0,
+    ):
+        self.commands = [tuple(cmd) for cmd in commands]
+        self.color = to_rgba(color) if color is not None else None
+        self.strokeColor = to_rgba(strokeColor) if strokeColor is not None else None
+        self.strokeWidth = float(strokeWidth or 0)
+        self.batch = batch
+        self.offset = [0.0, 0.0]
+        super().__init__()
+        if batch:
+            batch.add(self)
+
+    def push(self, x, y):
+        self.offset[0] += x
+        self.offset[1] += y
+
+    def _shifted_commands(self):
+        ox, oy = self.offset
+        if ox == 0 and oy == 0:
+            return self.commands
+        shifted = []
+        for cmd in self.commands:
+            op = cmd[0].upper()
+            if op in ("M", "L"):
+                shifted.append((op, cmd[1] + ox, cmd[2] + oy))
+            elif op == "C":
+                shifted.append(
+                    (
+                        "C",
+                        cmd[1] + ox,
+                        cmd[2] + oy,
+                        cmd[3] + ox,
+                        cmd[4] + oy,
+                        cmd[5] + ox,
+                        cmd[6] + oy,
+                    )
+                )
+            elif op == "Z":
+                shifted.append(("Z",))
+        return shifted
+
+    @staticmethod
+    def _flatten_cubic(p0, p1, p2, p3):
+        x0, y0 = p0
+        x1, y1 = p1
+        x2, y2 = p2
+        x3, y3 = p3
+        poly_len = (
+            math.hypot(x1 - x0, y1 - y0)
+            + math.hypot(x2 - x1, y2 - y1)
+            + math.hypot(x3 - x2, y3 - y2)
+        )
+        steps = max(12, min(160, int(math.ceil(poly_len / 4.0))))
+        pts = []
+        for i in range(1, steps + 1):
+            t = i / steps
+            u = 1.0 - t
+            u2 = u * u
+            t2 = t * t
+            w0 = u2 * u
+            w1 = 3.0 * u2 * t
+            w2 = 3.0 * u * t2
+            w3 = t2 * t
+            pts.append(
+                (
+                    w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3,
+                    w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3,
+                )
+            )
+        return pts
+
+    def _flatten_subpaths(self, surface_height: int) -> list[list[tuple[float, float]]]:
+        ox, oy = self.offset
+        subpaths: list[list[tuple[float, float]]] = []
+        current: list[tuple[float, float]] = []
+        cur = (0.0, 0.0)
+        for cmd in self.commands:
+            op = cmd[0].upper()
+            if op == "M":
+                if current:
+                    subpaths.append(current)
+                pt = (cmd[1] + ox, surface_height - (cmd[2] + oy))
+                current = [pt]
+                cur = pt
+            elif op == "L":
+                pt = (cmd[1] + ox, surface_height - (cmd[2] + oy))
+                current.append(pt)
+                cur = pt
+            elif op == "C":
+                p1 = (cmd[1] + ox, surface_height - (cmd[2] + oy))
+                p2 = (cmd[3] + ox, surface_height - (cmd[4] + oy))
+                p3 = (cmd[5] + ox, surface_height - (cmd[6] + oy))
+                current.extend(self._flatten_cubic(cur, p1, p2, p3))
+                cur = p3
+            elif op == "Z":
+                if current:
+                    subpaths.append(current)
+                    current = []
+        if current:
+            subpaths.append(current)
+        return subpaths
+
+    def drawPillow(self, surface: Image.Image):
+        w, h = surface.size
+        if w <= 0 or h <= 0:
+            return
+
+        subpaths = self._flatten_subpaths(h)
+        if not subpaths:
+            return
+
+        if self.color is not None and self.color[3] > 0:
+            all_pts = [pt for poly in subpaths if len(poly) >= 3 for pt in poly]
+            if all_pts:
+                xs = [p[0] for p in all_pts]
+                ys = [p[1] for p in all_pts]
+                x_lo = max(0, int(math.floor(min(xs))) - 1)
+                y_lo = max(0, int(math.floor(min(ys))) - 1)
+                x_hi = min(w, int(math.ceil(max(xs))) + 1)
+                y_hi = min(h, int(math.ceil(max(ys))) + 1)
+                bw = x_hi - x_lo
+                bh = y_hi - y_lo
+                if bw > 0 and bh > 0:
+                    ss = 4 if (bw * bh) <= 1_500_000 else 2
+                    mask_hi = Image.new("L", (bw * ss, bh * ss), 0)
+                    draw = ImageDraw.Draw(mask_hi)
+                    for poly in subpaths:
+                        if len(poly) < 3:
+                            continue
+                        scaled = [((px - x_lo) * ss, (py - y_lo) * ss) for px, py in poly]
+                        draw.polygon(scaled, fill=255)
+                    mask = mask_hi.resize((bw, bh), resample=Image.Resampling.BOX)
+                    cov = np.asarray(mask, dtype=np.uint16)
+                    r, g, b, alpha = self.color
+                    aa = (alpha * cov) // 255
+                    if np.any(aa):
+                        blendAlphaMask(surface, x_lo, y_lo, x_hi, y_hi, r, g, b, aa)
+
+        if self.strokeColor is not None and self.strokeWidth > 0 and self.strokeColor[3] > 0:
+            for poly in subpaths:
+                if len(poly) < 2:
+                    continue
+                for i in range(len(poly) - 1):
+                    drawLineOnPillowImage(
+                        surface,
+                        poly[i][0],
+                        poly[i][1],
+                        poly[i + 1][0],
+                        poly[i + 1][1],
+                        self.strokeColor,
+                        self.strokeWidth,
+                    )
+                drawLineOnPillowImage(
+                    surface,
+                    poly[-1][0],
+                    poly[-1][1],
+                    poly[0][0],
+                    poly[0][1],
+                    self.strokeColor,
+                    self.strokeWidth,
+                )
+
+    def drawSvg(self, doc: SvgDocument):
+        doc.add_path(
+            self._shifted_commands(),
+            self.color,
+            stroke_color=self.strokeColor,
+            stroke_width=self.strokeWidth,
+        )
+
+
 # NAMESPACE
 class shapes:
     Rectangle = Rectangle
@@ -661,3 +843,4 @@ class shapes:
     Batch = Batch
     LineSegment = LineSegment # multiple points
     Arc = Arc
+    Path = Path

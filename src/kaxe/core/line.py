@@ -205,3 +205,37 @@ def drawLineOnPillowImage(
             surface, x_lo, y_lo, x_hi, y_hi,
             b_idx - y_lo, a - x_lo, r, g, b, aa,
         )
+
+
+def blendAlphaMask(
+    surface: Image.Image,
+    x_lo: int,
+    y_lo: int,
+    x_hi: int,
+    y_hi: int,
+    r: int,
+    g: int,
+    b: int,
+    aa: np.ndarray,
+) -> None:
+    """Alpha-blend a 2D ``uint16`` opacity mask ``aa`` onto ``surface`` within ``[x_lo:x_hi, y_lo:y_hi]``."""
+    buf = getattr(surface, "_kaxe_buf", None)
+    if buf is not None:
+        patch = buf[y_lo:y_hi, x_lo:x_hi]
+        _blend_slice_rgba(patch, r, g, b, aa)
+        buf[y_lo:y_hi, x_lo:x_hi] = patch
+        return
+
+    _blend_into_surface_crop(
+        surface,
+        x_lo,
+        y_lo,
+        x_hi,
+        y_hi,
+        slice(None),
+        slice(None),
+        r,
+        g,
+        b,
+        aa,
+    )
