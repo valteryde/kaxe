@@ -73,7 +73,7 @@ class Bubble:
         text = Text(self.text, *centerpos, self.fontSize)
         size = max(text.width, text.height) / 2
 
-        lineThickness = max(1, int(self.lineThickness * scale))
+        lineThickness = max(0, int(self.lineThickness * scale))
         radius = size+2*lineThickness + self.padding
         centerpos = np.array(centerpos)
         v = np.array(parent.pixel(*self.lineEndPos)) - centerpos
