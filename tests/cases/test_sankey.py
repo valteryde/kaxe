@@ -316,3 +316,159 @@ def test_path_shape_pillow_buffer_crop_push_and_svg():
     p_buf.drawSvg(doc)
     xml = doc.serialize()
     assert "M 15.0," in xml and "C " in xml
+
+
+@unit()
+def test_sankey_skip_layer_routing_no_node_overlap():
+    # Multi-skip hydraulic flow graph matching real-world energy balance topology
+    def _build(sort="auto"):
+        s = _new_sankey(sort=sort)
+        s.add("Supply", "Hydraulics", 2.46)
+        s.add("Potential released", "Actuator work", 4.305)
+        s.add("Payload picked up", "Actuator work", 0.238)
+        s.add("Kinetic energy", "Actuator work", 0.007)
+        s.add("Piston chambers", "Hydraulics", 0.03)
+        s.add("Actuator work", "Hydraulics", 3.80)
+        s.add("Hydraulics", "Accumulator", 1.94)
+        s.add("Hydraulics", "Hydraulic residual", 0.06)
+        s.add("Hydraulics", "Other storage", 0.68)
+        s.add("Hydraulics", "Valve throttling", 3.32)
+        s.add("Hydraulics", "Orifice heat", 0.24)
+        s.add("Hydraulics", "Tank", 0.05)
+        s.add("Actuator work", "Friction", 0.75)
+        return s
+
+    for sort_mode in ("auto", "input"):
+        chart = _build(sort=sort_mode)
+        layout = chart._resolve_layout()
+        node_boxes = layout["node_boxes"]
+        ports = layout["link_ports"]
+
+        # Every skip-layer link must have one virtual waypoint per skipped column,
+        # and no waypoint may overlap any real node or other waypoint in that column.
+        col_bands: dict[int, list[tuple[float, float]]] = {}
+        for nid, box in node_boxes.items():
+            col_bands.setdefault(box["col"], []).append((box["y0"], box["y1"]))
+
+        for link in chart._links:
+            p = ports[link.index]
+            span = p["dst_col"] - p["src_col"]
+            wps = p["waypoints"]
+            assert len(wps) == max(0, span - 1)
+            for offset, (wx0, wx1, wy_bot, wy_top) in enumerate(wps):
+                col_c = p["src_col"] + 1 + offset
+                assert wx1 > wx0
+                assert wy_top > wy_bot
+                for b0, b1 in col_bands.get(col_c, []):
+                    assert wy_bot >= b1 - 1e-6 or wy_top <= b0 + 1e-6, (
+                        f"skip-link {link.source}->{link.target} waypoint [{wy_bot}, {wy_top}] "
+                        f"overlaps item [{b0}, {b1}] in col {col_c} ({sort_mode})"
+                    )
+                col_bands.setdefault(col_c, []).append((wy_bot, wy_top))
+
+        # Check SVG export keeps 1 path per link even with multi-segment waypoints
+        svg_buf = BytesIO()
+        chart.save(svg_buf, format="svg")
+        root = parse_svg_root(svg_buf.getvalue().decode("utf-8"))
+        paths = [el.attrib.get("d", "") for el in root.iter() if el.tag.endswith("path")]
+        assert len(paths) == len(chart._links)
+        assert all("C " in d and "Z" in d for d in paths)
+
+    # Under sort="auto", all inter-column spans must have zero crossings
+    auto_layout = _build(sort="auto")._resolve_layout()
+    auto_ports = auto_layout["link_ports"]
+    span_segments: dict[int, list[tuple[float, float]]] = {}
+    for link in _build(sort="auto")._links:
+        p = auto_ports[link.index]
+        pts = [
+            ((p["y0_bot"] + p["y0_top"]) / 2.0),
+            *[(wy_b + wy_t) / 2.0 for _, _, wy_b, wy_t in p["waypoints"]],
+            ((p["y1_bot"] + p["y1_top"]) / 2.0),
+        ]
+        for idx in range(len(pts) - 1):
+            span_segments.setdefault(p["src_col"] + idx, []).append((pts[idx], pts[idx + 1]))
+    for span_idx, segs in span_segments.items():
+        for i in range(len(segs)):
+            for j in range(i + 1, len(segs)):
+                a0, a1 = segs[i]
+                b0, b1 = segs[j]
+                if abs(a0 - b0) > 1e-6 and abs(a1 - b1) > 1e-6:
+                    assert (a0 - b0) * (a1 - b1) > 0, f"crossing detected in span {span_idx}"
+
+    # Diamond skip-layer alignment check: Start -> ShortSink clears Mid1 and Mid2
+    diamond = _new_sankey(align="justify")
+    diamond.add("Start", "Mid1", 10)
+    diamond.add("Mid1", "Mid2", 10)
+    diamond.add("Mid2", "End", 10)
+    diamond.add("Start", "ShortSink", 5)
+    dl = diamond._resolve_layout()
+    short_wps = dl["link_ports"][3]["waypoints"]
+    assert len(short_wps) == 2
+    for col_idx, (_, _, wy_bot, wy_top) in zip((1, 2), short_wps):
+        mid_box = dl["node_boxes"][f"Mid{col_idx}"]
+        assert wy_top <= mid_box["y0"] + 1e-6 or wy_bot >= mid_box["y1"] - 1e-6
+
+
+@unit()
+def test_sankey_deterministic_barycenter_with_ties():
+    # Single-parent fan-out children with different weights must preserve insertion order
+    # without IEEE-754 ULP tie-breaking jitter before/after bake.
+    chart = _new_sankey(sort="auto")
+    for name, val in [
+        ("Accumulator", 1.94),
+        ("Hydraulic residual", 0.06),
+        ("Other storage", 0.68),
+        ("Valve throttling", 3.32),
+        ("Orifice heat", 0.24),
+        ("Tank", 0.05),
+    ]:
+        chart.add("Hydraulics", name, val)
+    before_cols = chart._resolve_layout()["columns"]
+    chart.__bake__()
+    after_cols = chart._resolve_layout()["columns"]
+    expected = ["Accumulator", "Hydraulic residual", "Other storage", "Valve throttling", "Orifice heat", "Tank"]
+    assert before_cols[1] == expected
+    assert after_cols[1] == expected
+
+
+@unit()
+def test_sankey_dense_labels_and_many_columns_no_overlap():
+    from kaxe.core.text import Text
+
+    # 1. Dense small nodes + interior node label + link values
+    dense = _new_sankey()
+    for i in range(10):
+        dense.add(f"Tiny {i}", "Long Intermediate Subsystem", 0.5 + 0.1 * (i % 3))
+    dense.add("Main Feed", "Long Intermediate Subsystem", 40)
+    dense.add("Long Intermediate Subsystem", "Final Output", 45)
+    dense.style(width=1800, height=900, fontSize=36, showValues=True, showLinkValues=True)
+    dense.title("Dense", stages=["In", "Mid", "Out"])
+    dense.__bake__()
+
+    # Collect all Text shapes rendered inside label batches (excluding title/stage headers above y_top)
+    y_top_bound = dense._resolve_layout()["y_top"]
+    text_boxes = []
+    for shape in dense.shapes:
+        if hasattr(shape, "objects"):
+            for obj in shape.objects:
+                if isinstance(obj, Text):
+                    cx, cy = obj.getCenterPos()
+                    if cy <= y_top_bound + 1e-3:
+                        text_boxes.append((cx, cy, obj.width, obj.height, obj.text))
+
+    for i in range(len(text_boxes)):
+        cx1, cy1, w1, h1, t1 = text_boxes[i]
+        for j in range(i + 1, len(text_boxes)):
+            cx2, cy2, w2, h2, t2 = text_boxes[j]
+            x_overlap = abs(cx1 - cx2) < (w1 + w2) / 2.0
+            y_overlap = abs(cy1 - cy2) < (h1 + h2) / 2.0
+            assert not (x_overlap and y_overlap), f"label overlap between {t1!r} and {t2!r}"
+
+    # 2. Many columns with oversized nodeWidth must never overlap horizontally
+    chain = _new_sankey()
+    for idx in range(12):
+        chain.add(f"N{idx}", f"N{idx + 1}", 10)
+    chain.style(width=1200, nodeWidth=300)
+    cl = chain._resolve_layout()
+    for idx in range(12):
+        assert cl["node_boxes"][f"N{idx}"]["x1"] < cl["node_boxes"][f"N{idx + 1}"]["x0"]

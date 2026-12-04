@@ -45,6 +45,24 @@ class _LinkSpec:
     legend: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class _VirtualNode:
+    """Intermediate pass-through waypoint for links spanning multiple layers."""
+
+    link_index: int
+    layer: int
+
+
+@dataclass(frozen=True)
+class _SegEdge:
+    """Single-span edge connecting adjacent layers in the augmented graph."""
+
+    source: Any
+    target: Any
+    value: float
+    link_index: int
+
+
 def _validate_flow_value(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(f"Sankey link value must be a real number, got {type(value).__name__}")
@@ -150,26 +168,43 @@ def _compute_node_flows(
     return in_flows, out_flows, node_values
 
 
+def _effective_column_gap(count: int, plot_height: float, desired_gap: float) -> float:
+    if count <= 1 or plot_height <= 0:
+        return 0.0
+    max_total_gap = plot_height * 0.55
+    if desired_gap * (count - 1) > max_total_gap:
+        return max_total_gap / (count - 1)
+    return desired_gap
+
+
 def _column_heights_and_gap(
     col: Sequence[Any],
-    node_values: dict[Any, float],
+    item_values: dict[Any, float],
     px_per_unit: float,
     plot_height: float,
     node_gap: float,
     min_node_height: float,
 ) -> tuple[list[float], float, float]:
-    heights = [
-        node_values[nid] * px_per_unit if px_per_unit > 0 and node_values[nid] > 0 else min_node_height
-        for nid in col
-    ]
+    pos_count = sum(1 for item in col if item_values[item] > 0)
+    zero_count = len(col) - pos_count
     eff_gap = _effective_column_gap(len(col), plot_height, node_gap)
+    eff_min_h = min_node_height
+    if zero_count > 0 and plot_height > 0:
+        avail_after_gaps = max(1.0, plot_height - eff_gap * max(0, len(col) - 1))
+        zero_budget = avail_after_gaps if pos_count == 0 else avail_after_gaps * 0.5
+        if zero_count * eff_min_h > zero_budget:
+            eff_min_h = max(1.0, zero_budget / zero_count)
+    heights = [
+        item_values[item] * px_per_unit if px_per_unit > 0 and item_values[item] > 0 else eff_min_h
+        for item in col
+    ]
     total_h = sum(heights) + eff_gap * max(0, len(col) - 1)
     return heights, eff_gap, total_h
 
 
 def _column_y_centers(
     columns: Sequence[Sequence[Any]],
-    node_values: dict[Any, float],
+    item_values: dict[Any, float],
     px_per_unit: float,
     plot_y_bot: float,
     plot_height: float,
@@ -181,39 +216,130 @@ def _column_y_centers(
         if not col:
             continue
         heights, eff_gap, total_h = _column_heights_and_gap(
-            col, node_values, px_per_unit, plot_height, node_gap, min_node_height
+            col, item_values, px_per_unit, plot_height, node_gap, min_node_height
         )
         y_cursor = plot_y_bot + (plot_height + total_h) / 2.0
-        for nid, h in zip(col, heights):
-            centers[nid] = y_cursor - h / 2.0
+        for item, h in zip(col, heights):
+            centers[item] = y_cursor - h / 2.0
             y_cursor -= h + eff_gap
     return centers
 
 
-def _effective_column_gap(count: int, plot_height: float, desired_gap: float) -> float:
-    if count <= 1 or plot_height <= 0:
-        return 0.0
-    max_total_gap = plot_height * 0.55
-    if desired_gap * (count - 1) > max_total_gap:
-        return max_total_gap / (count - 1)
-    return desired_gap
-
-
 def _compute_px_scale(
     columns: Sequence[Sequence[Any]],
-    node_values: dict[Any, float],
+    item_values: dict[Any, float],
     plot_height: float,
     node_gap: float,
+    min_node_height: float = 0.0,
 ) -> float:
     scale = math.inf
     for col in columns:
-        col_sum = sum(node_values[nid] for nid in col)
+        col_sum = sum(item_values[item] for item in col if item_values[item] > 0)
         if col_sum <= 0:
             continue
+        zero_count = sum(1 for item in col if item_values[item] <= 0)
         eff_gap = _effective_column_gap(len(col), plot_height, node_gap)
-        avail = max(1.0, plot_height - eff_gap * max(0, len(col) - 1))
+        avail_after_gaps = max(1.0, plot_height - eff_gap * max(0, len(col) - 1))
+        zero_reserved = min(zero_count * min_node_height, avail_after_gaps * 0.5)
+        avail = max(1.0, avail_after_gaps - zero_reserved)
         scale = min(scale, avail / col_sum)
     return 0.0 if math.isinf(scale) else scale
+
+
+def _resolve_1d_overlaps(
+    targets: Sequence[float],
+    heights: Sequence[float],
+    weights: Sequence[float],
+    min_gap: float,
+    y_min: Optional[float] = None,
+    y_max: Optional[float] = None,
+) -> list[float]:
+    """
+    Resolve 1D vertical overlaps for items ordered top-to-bottom using weighted
+    Pool-Adjacent-Violators (minimum weighted squared displacement) plus bounds clamping.
+    """
+    n = len(targets)
+    if n == 0:
+        return []
+    if n == 1:
+        cy = float(targets[0])
+        hh = heights[0] / 2.0
+        if y_min is not None and cy - hh < y_min:
+            cy = y_min + hh
+        if y_max is not None and cy + hh > y_max:
+            cy = y_max - hh
+        return [cy]
+
+    req_dist = [0.0] * n
+    offsets = [0.0] * n
+    for i in range(1, n):
+        req_dist[i] = (heights[i - 1] + heights[i]) / 2.0 + min_gap
+        offsets[i] = offsets[i - 1] + req_dist[i]
+
+    blocks: list[list[float]] = []
+    for target, off, w in zip(targets, offsets, weights):
+        w_eff = w if w > 0 else 1.0
+        blocks.append([w_eff * (target + off), w_eff, 1])
+        while len(blocks) >= 2:
+            if (blocks[-2][0] / blocks[-2][1]) < (blocks[-1][0] / blocks[-1][1]):
+                b = blocks.pop()
+                blocks[-1][0] += b[0]
+                blocks[-1][1] += b[1]
+                blocks[-1][2] += b[2]
+            else:
+                break
+
+    cys: list[float] = []
+    idx = 0
+    for sum_wu, sum_w, count in blocks:
+        u_val = sum_wu / sum_w
+        for _ in range(int(count)):
+            cys.append(u_val - offsets[idx])
+            idx += 1
+
+    def _clamp_top() -> None:
+        if y_max is None:
+            return
+        if cys[0] + heights[0] / 2.0 > y_max:
+            cys[0] = y_max - heights[0] / 2.0
+            for i in range(1, n):
+                cys[i] = min(cys[i], cys[i - 1] - req_dist[i])
+
+    def _clamp_bottom() -> None:
+        if y_min is None:
+            return
+        if cys[-1] - heights[-1] / 2.0 < y_min:
+            cys[-1] = y_min + heights[-1] / 2.0
+            for i in range(n - 2, -1, -1):
+                cys[i] = max(cys[i], cys[i + 1] + req_dist[i + 1])
+
+    total_span = sum(heights) + min_gap * (n - 1)
+    if y_min is not None and y_max is not None and total_span > (y_max - y_min):
+        _clamp_bottom()
+        _clamp_top()
+    else:
+        _clamp_top()
+        _clamp_bottom()
+    return cys
+
+
+def _edge_barycenter(
+    edges: Sequence[Any],
+    neighbor_fn,
+    centers: dict[Any, float],
+) -> Optional[float]:
+    if not edges:
+        return None
+    first_c = centers[neighbor_fn(edges[0])]
+    if len(edges) == 1 or all(centers[neighbor_fn(e)] == first_c for e in edges[1:]):
+        return first_c
+    weighted_sum = 0.0
+    total_w = 0.0
+    for edge in edges:
+        w = edge.value if edge.value > 0 else 1e-6
+        weighted_sum += w * centers[neighbor_fn(edge)]
+        total_w += w
+    return weighted_sum / total_w if total_w > 0 else first_c
 
 
 def _barycenter_sort_column(
@@ -222,115 +348,284 @@ def _barycenter_sort_column(
     node_specs: dict[Any, _NodeSpec],
     edges_fn,
     neighbor_fn,
+    *,
+    real_locked: bool = False,
 ) -> list[Any]:
-    pos_map = {nid: idx for idx, nid in enumerate(col)}
-    scored: list[tuple] = []
-    for nid in col:
+    pos_map = {item: idx for idx, item in enumerate(col)}
+    if real_locked:
+        # Real nodes keep their fixed relative order; virtual nodes slot by neighbor barycenter.
+        scored = []
+        for item in col:
+            if isinstance(item, _VirtualNode):
+                cy = _edge_barycenter(edges_fn(item), neighbor_fn, centers)
+                score = cy if cy is not None else centers[item]
+            else:
+                score = centers[item]
+            scored.append((-round(score, 6), 0 if isinstance(item, _VirtualNode) else 1, pos_map[item], item))
+        scored.sort(key=lambda t: t[:3])
+        return [t[3] for t in scored]
+
+    has_pinned = any((not isinstance(item, _VirtualNode)) and node_specs[item].order is not None for item in col)
+    if not has_pinned:
+        scored = []
+        for item in col:
+            cy = _edge_barycenter(edges_fn(item), neighbor_fn, centers)
+            score = cy if cy is not None else centers[item]
+            scored.append((-round(score, 6), pos_map[item], item))
+        scored.sort(key=lambda t: t[:2])
+        return [t[2] for t in scored]
+
+    # Column has pinned real nodes: sort real nodes respecting pinned order,
+    # then interleave virtual nodes by their barycenter without displacing pinned order.
+    real_items = [item for item in col if not isinstance(item, _VirtualNode)]
+    real_scored = []
+    for nid in real_items:
         spec = node_specs[nid]
-        weighted_sum = 0.0
-        total_w = 0.0
-        for link in edges_fn(nid):
-            w = link.value if link.value > 0 else 1e-6
-            weighted_sum += w * centers[neighbor_fn(link)]
-            total_w += w
-        cy = weighted_sum / total_w if total_w > 0 else centers[nid]
-        scored.append(
+        cy = _edge_barycenter(edges_fn(nid), neighbor_fn, centers)
+        score = cy if cy is not None else centers[nid]
+        real_scored.append(
             (
                 0 if spec.order is not None else 1,
                 spec.order if spec.order is not None else 0,
-                -cy,
+                -round(score, 6),
                 pos_map[nid],
                 nid,
             )
         )
-    scored.sort(key=lambda item: item[:4])
-    return [item[4] for item in scored]
+    real_scored.sort(key=lambda t: t[:4])
+    sorted_reals = [t[4] for t in real_scored]
+
+    virtuals = [item for item in col if isinstance(item, _VirtualNode)]
+    if not virtuals:
+        return sorted_reals
+
+    # Re-use real nodes' monotonic slot centers so virtuals interleave freely
+    real_slot_cys = sorted((centers[nid] for nid in sorted_reals), reverse=True)
+    combined = [
+        (-round(slot_cy, 6), 1, pos_map[nid], nid)
+        for nid, slot_cy in zip(sorted_reals, real_slot_cys)
+    ]
+    for vn in virtuals:
+        cy = _edge_barycenter(edges_fn(vn), neighbor_fn, centers)
+        score = cy if cy is not None else centers[vn]
+        combined.append((-round(score, 6), 0, pos_map[vn], vn))
+    combined.sort(key=lambda t: t[:3])
+    return [t[3] for t in combined]
+
+
+def _count_span_crossings(
+    pos_left: dict[Any, int],
+    pos_right: dict[Any, int],
+    edges: Sequence[_SegEdge],
+) -> int:
+    m = len(edges)
+    if m <= 1:
+        return 0
+    crossings = 0
+    for i in range(m):
+        e1 = edges[i]
+        u1 = pos_left[e1.source]
+        v1 = pos_right[e1.target]
+        for j in range(i + 1, m):
+            e2 = edges[j]
+            u2 = pos_left[e2.source]
+            v2 = pos_right[e2.target]
+            if u1 != u2 and v1 != v2 and (u1 - u2) * (v1 - v2) < 0:
+                crossings += 1
+    return crossings
+
+
+def _can_swap_items(a: Any, b: Any, node_specs: dict[Any, _NodeSpec], sort_mode: str) -> bool:
+    a_virt = isinstance(a, _VirtualNode)
+    b_virt = isinstance(b, _VirtualNode)
+    if sort_mode != "auto":
+        return a_virt or b_virt
+    if not a_virt and not b_virt:
+        if node_specs[a].order is not None or node_specs[b].order is not None:
+            return False
+    return True
+
+
+def _transpose_columns(
+    ordered: list[list[Any]],
+    span_edges: list[list[_SegEdge]],
+    node_specs: dict[Any, _NodeSpec],
+    sort_mode: str,
+) -> None:
+    """Greedily swap adjacent unconstrained items within columns when crossings strictly decrease."""
+    num_cols = len(ordered)
+    if num_cols <= 1:
+        return
+    pos_maps = [{item: idx for idx, item in enumerate(col)} for col in ordered]
+
+    def _local_crossings(col_idx: int) -> int:
+        total = 0
+        if col_idx > 0:
+            total += _count_span_crossings(pos_maps[col_idx - 1], pos_maps[col_idx], span_edges[col_idx - 1])
+        if col_idx < num_cols - 1:
+            total += _count_span_crossings(pos_maps[col_idx], pos_maps[col_idx + 1], span_edges[col_idx])
+        return total
+
+    for _ in range(6):
+        improved = False
+        for col_idx in range(num_cols):
+            col = ordered[col_idx]
+            if len(col) <= 1:
+                continue
+            pm = pos_maps[col_idx]
+            for i in range(len(col) - 1):
+                a, b = col[i], col[i + 1]
+                if not _can_swap_items(a, b, node_specs, sort_mode):
+                    continue
+                before = _local_crossings(col_idx)
+                if before == 0:
+                    break
+                col[i], col[i + 1] = b, a
+                pm[a], pm[b] = i + 1, i
+                after = _local_crossings(col_idx)
+                if after < before:
+                    improved = True
+                else:
+                    col[i], col[i + 1] = a, b
+                    pm[a], pm[b] = i, i + 1
+        if not improved:
+            break
 
 
 def _order_columns(
     columns: list[list[Any]],
     node_specs: dict[Any, _NodeSpec],
-    node_values: dict[Any, float],
-    in_edges: dict[Any, list[_LinkSpec]],
-    out_edges: dict[Any, list[_LinkSpec]],
+    item_values: dict[Any, float],
+    aug_in_edges: dict[Any, list[_SegEdge]],
+    aug_out_edges: dict[Any, list[_SegEdge]],
+    span_edges: list[list[_SegEdge]],
+    link_by_index: dict[int, _LinkSpec],
+    layers: dict[Any, int],
     sort_mode: str,
     plot_y_bot: float,
     plot_height: float,
     node_gap: float,
     px_per_unit: float,
 ) -> list[list[Any]]:
-    ordered: list[list[Any]] = []
+    ordered_reals: list[list[Any]] = []
     for col in columns:
+        reals = [item for item in col if not isinstance(item, _VirtualNode)]
         if sort_mode == "descending":
-            ordered.append(
-                sorted(
-                    col,
-                    key=lambda nid: (
-                        0 if node_specs[nid].order is not None else 1,
-                        node_specs[nid].order if node_specs[nid].order is not None else 0,
-                        -node_values[nid],
-                        node_specs[nid].index,
-                    ),
+            reals.sort(
+                key=lambda nid: (
+                    0 if node_specs[nid].order is not None else 1,
+                    node_specs[nid].order if node_specs[nid].order is not None else 0,
+                    -item_values[nid],
+                    node_specs[nid].index,
                 )
             )
         else:
-            ordered.append(
-                sorted(
-                    col,
-                    key=lambda nid: (
-                        0 if node_specs[nid].order is not None else 1,
-                        node_specs[nid].order if node_specs[nid].order is not None else 0,
-                        node_specs[nid].index,
-                    ),
+            reals.sort(
+                key=lambda nid: (
+                    0 if node_specs[nid].order is not None else 1,
+                    node_specs[nid].order if node_specs[nid].order is not None else 0,
+                    node_specs[nid].index,
                 )
             )
-
-    if sort_mode != "auto" or len(ordered) <= 1:
-        return ordered
+        ordered_reals.append(reals)
 
     min_h = max(4.0, plot_height * 0.01)
+    real_centers = _column_y_centers(
+        ordered_reals, item_values, px_per_unit, plot_y_bot, plot_height, node_gap, min_h
+    )
+
+    # Interleave virtual nodes initially at linearly interpolated height between endpoints
+    ordered: list[list[Any]] = []
+    for col_idx, col in enumerate(columns):
+        reals = ordered_reals[col_idx]
+        virtuals = [item for item in col if isinstance(item, _VirtualNode)]
+        if not virtuals:
+            ordered.append(list(reals))
+            continue
+        items_scored = [( -real_centers[nid], 1, idx, nid) for idx, nid in enumerate(reals)]
+        for vn in virtuals:
+            lnk = link_by_index[vn.link_index]
+            c_src = layers[lnk.source]
+            c_dst = layers[lnk.target]
+            t = (col_idx - c_src) / max(1, c_dst - c_src)
+            ideal_y = (1.0 - t) * real_centers[lnk.source] + t * real_centers[lnk.target]
+            items_scored.append((-round(ideal_y, 6), 0, vn.link_index, vn))
+        items_scored.sort(key=lambda entry: entry[:3])
+        ordered.append([entry[3] for entry in items_scored])
+
+    if len(ordered) <= 1:
+        return ordered
+
+    real_locked = sort_mode != "auto"
     for _ in range(12):
         prev_snapshot = [list(c) for c in ordered]
-        centers = _column_y_centers(ordered, node_values, px_per_unit, plot_y_bot, plot_height, node_gap, min_h)
+        centers = _column_y_centers(ordered, item_values, px_per_unit, plot_y_bot, plot_height, node_gap, min_h)
         for col_idx in range(1, len(ordered)):
-            ordered[col_idx] = _barycenter_sort_column(
-                ordered[col_idx],
-                centers,
-                node_specs,
-                lambda nid: in_edges[nid],
-                lambda link: link.source,
-            )
-            centers = _column_y_centers(ordered, node_values, px_per_unit, plot_y_bot, plot_height, node_gap, min_h)
+            if not real_locked or any(isinstance(it, _VirtualNode) for it in ordered[col_idx]):
+                ordered[col_idx] = _barycenter_sort_column(
+                    ordered[col_idx],
+                    centers,
+                    node_specs,
+                    lambda item: aug_in_edges[item],
+                    lambda edge: edge.source,
+                    real_locked=real_locked,
+                )
+                centers = _column_y_centers(
+                    ordered, item_values, px_per_unit, plot_y_bot, plot_height, node_gap, min_h
+                )
 
         for col_idx in range(len(ordered) - 2, -1, -1):
-            ordered[col_idx] = _barycenter_sort_column(
-                ordered[col_idx],
-                centers,
-                node_specs,
-                lambda nid: out_edges[nid],
-                lambda link: link.target,
-            )
-            centers = _column_y_centers(ordered, node_values, px_per_unit, plot_y_bot, plot_height, node_gap, min_h)
+            if not real_locked or any(isinstance(it, _VirtualNode) for it in ordered[col_idx]):
+                ordered[col_idx] = _barycenter_sort_column(
+                    ordered[col_idx],
+                    centers,
+                    node_specs,
+                    lambda item: aug_out_edges[item],
+                    lambda edge: edge.target,
+                    real_locked=real_locked,
+                )
+                centers = _column_y_centers(
+                    ordered, item_values, px_per_unit, plot_y_bot, plot_height, node_gap, min_h
+                )
 
         if ordered == prev_snapshot:
             break
 
+    _transpose_columns(ordered, span_edges, node_specs, sort_mode)
     return ordered
 
 
-def _nudge_label_positions(entries: list[dict], min_gap: float = 6.0) -> None:
+def _nudge_label_positions(
+    entries: list[dict],
+    min_gap: float = 6.0,
+    *,
+    y_min: Optional[float] = None,
+    y_max: Optional[float] = None,
+) -> None:
     """Resolve vertical overlaps among labels sharing one side of a column."""
     if len(entries) <= 1:
+        if len(entries) == 1:
+            resolved = _resolve_1d_overlaps(
+                [entries[0]["cy"]],
+                [entries[0]["h"]],
+                [1.0],
+                min_gap,
+                y_min=y_min,
+                y_max=y_max,
+            )
+            entries[0]["cy"] = resolved[0]
         return
     entries.sort(key=lambda e: -e["cy"])
-    for idx in range(1, len(entries)):
-        prev = entries[idx - 1]
-        cur = entries[idx]
-        prev_bottom = prev["cy"] - prev["h"] / 2.0
-        cur_top = cur["cy"] + cur["h"] / 2.0
-        overlap = cur_top - (prev_bottom - min_gap)
-        if overlap > 0:
-            cur["cy"] -= overlap
+    resolved = _resolve_1d_overlaps(
+        [e["cy"] for e in entries],
+        [e["h"] for e in entries],
+        [1.0] * len(entries),
+        min_gap,
+        y_min=y_min,
+        y_max=y_max,
+    )
+    for entry, cy in zip(entries, resolved):
+        entry["cy"] = cy
 
 
 def _ribbon_commands(
@@ -341,17 +636,45 @@ def _ribbon_commands(
     y1_bot: float,
     y1_top: float,
     curvature: float,
+    waypoints: Sequence[tuple[float, float, float, float]] = (),
 ) -> list[tuple]:
-    dx = (x1 - x0) * curvature
-    cx0 = x0 + dx
-    cx1 = x1 - dx
-    return [
-        ("M", x0, y0_top),
-        ("C", cx0, y0_top, cx1, y1_top, x1, y1_top),
-        ("L", x1, y1_bot),
-        ("C", cx1, y1_bot, cx0, y0_bot, x0, y0_bot),
-        ("Z",),
-    ]
+    if not waypoints:
+        dx = (x1 - x0) * curvature
+        cx0 = x0 + dx
+        cx1 = x1 - dx
+        return [
+            ("M", x0, y0_top),
+            ("C", cx0, y0_top, cx1, y1_top, x1, y1_top),
+            ("L", x1, y1_bot),
+            ("C", cx1, y1_bot, cx0, y0_bot, x0, y0_bot),
+            ("Z",),
+        ]
+
+    cmds: list[tuple] = [("M", x0, y0_top)]
+    cur_x, cur_y = x0, y0_top
+    for wx0, wx1, _, wy_top in waypoints:
+        dx = (wx0 - cur_x) * curvature
+        cmds.append(("C", cur_x + dx, cur_y, wx0 - dx, wy_top, wx0, wy_top))
+        if wx1 > wx0:
+            cmds.append(("L", wx1, wy_top))
+        cur_x, cur_y = wx1, wy_top
+
+    dx = (x1 - cur_x) * curvature
+    cmds.append(("C", cur_x + dx, cur_y, x1 - dx, y1_top, x1, y1_top))
+    cmds.append(("L", x1, y1_bot))
+
+    cur_x, cur_y = x1, y1_bot
+    for wx0, wx1, wy_bot, _ in reversed(waypoints):
+        dx = (cur_x - wx1) * curvature
+        cmds.append(("C", cur_x - dx, cur_y, wx1 + dx, wy_bot, wx1, wy_bot))
+        if wx1 > wx0:
+            cmds.append(("L", wx0, wy_bot))
+        cur_x, cur_y = wx0, wy_bot
+
+    dx = (cur_x - x0) * curvature
+    cmds.append(("C", cur_x - dx, cur_y, x0 + dx, y0_bot, x0, y0_bot))
+    cmds.append(("Z",))
+    return cmds
 
 
 class Sankey(Window):
@@ -572,6 +895,115 @@ class Sankey(Window):
             self._stage_titles = list(stages)
         return self
 
+    def _relax_column_ys(
+        self,
+        ordered: list[list[Any]],
+        item_values: dict[Any, float],
+        aug_in_edges: dict[Any, list[_SegEdge]],
+        aug_out_edges: dict[Any, list[_SegEdge]],
+        px_per_unit: float,
+        y_bot: float,
+        y_top: float,
+        plot_h: float,
+        node_gap: float,
+        min_h: float,
+    ) -> tuple[dict[Any, float], dict[Any, float]]:
+        item_cy: dict[Any, float] = {}
+        item_h: dict[Any, float] = {}
+        col_eff_gaps: list[float] = []
+        col_heights: list[list[float]] = []
+
+        for col in ordered:
+            if not col:
+                col_eff_gaps.append(0.0)
+                col_heights.append([])
+                continue
+            heights, eff_gap, total_h = _column_heights_and_gap(
+                col, item_values, px_per_unit, plot_h, node_gap, min_h
+            )
+            col_eff_gaps.append(eff_gap)
+            col_heights.append(heights)
+            y_cursor = y_bot + (plot_h + total_h) / 2.0
+            for item, h in zip(col, heights):
+                item_h[item] = h
+                item_cy[item] = y_cursor - h / 2.0
+                y_cursor -= h + eff_gap
+
+        if len(ordered) <= 1:
+            return item_cy, item_h
+
+        item_pos = {item: idx for col in ordered for idx, item in enumerate(col)}
+        out_offset: dict[_SegEdge, float] = {}
+        in_offset: dict[_SegEdge, float] = {}
+
+        for col in ordered:
+            for item in col:
+                h_u = item_h[item]
+                val_u = item_values[item]
+                outs = sorted(aug_out_edges[item], key=lambda e: (item_pos[e.target], e.link_index))
+                cursor = h_u / 2.0
+                for edge in outs:
+                    lh = h_u * (edge.value / val_u) if val_u > 0 else 0.0
+                    out_offset[edge] = cursor - lh / 2.0
+                    cursor -= lh
+
+                ins = sorted(aug_in_edges[item], key=lambda e: (item_pos[e.source], e.link_index))
+                cursor = h_u / 2.0
+                for edge in ins:
+                    lh = h_u * (edge.value / val_u) if val_u > 0 else 0.0
+                    in_offset[edge] = cursor - lh / 2.0
+                    cursor -= lh
+
+        def _relax_col(col_idx: int, alpha: float, use_in: bool, use_out: bool) -> None:
+            col = ordered[col_idx]
+            if not col:
+                return
+            targets: list[float] = []
+            heights = col_heights[col_idx]
+            weights = [max(1.0, h) for h in heights]
+            for item in col:
+                w_sum = 0.0
+                y_sum = 0.0
+                if use_in:
+                    for edge in aug_in_edges[item]:
+                        w = edge.value if edge.value > 0 else 1e-6
+                        implied = item_cy[edge.source] + out_offset[edge] - in_offset[edge]
+                        y_sum += w * implied
+                        w_sum += w
+                if use_out:
+                    for edge in aug_out_edges[item]:
+                        w = edge.value if edge.value > 0 else 1e-6
+                        implied = item_cy[edge.target] + in_offset[edge] - out_offset[edge]
+                        y_sum += w * implied
+                        w_sum += w
+                if w_sum > 0:
+                    target = y_sum / w_sum
+                    targets.append(item_cy[item] + alpha * (target - item_cy[item]))
+                else:
+                    targets.append(item_cy[item])
+
+            resolved = _resolve_1d_overlaps(
+                targets,
+                heights,
+                weights,
+                col_eff_gaps[col_idx],
+                y_min=y_bot,
+                y_max=y_top,
+            )
+            for item, cy in zip(col, resolved):
+                item_cy[item] = cy
+
+        alpha = 0.9
+        num_cols = len(ordered)
+        for _ in range(14):
+            for col_idx in range(num_cols - 1, -1, -1):
+                _relax_col(col_idx, alpha, use_in=True, use_out=True)
+            for col_idx in range(num_cols):
+                _relax_col(col_idx, alpha, use_in=True, use_out=True)
+            alpha *= 0.85
+
+        return item_cy, item_h
+
     def _resolve_layout(self) -> dict[str, Any]:
         align = self.getAttr("nodeAlign") or self.align
         sort_mode = self.getAttr("nodeSort") or self.sort
@@ -590,11 +1022,44 @@ class Sankey(Window):
         layers = _assign_layers(topo_order, self._nodes, out_edges, in_edges, align)
         max_layer = max(layers.values(), default=0)
 
-        columns: list[list[Any]] = [[] for _ in range(max_layer + 1)]
-        for nid in self._node_order:
-            columns[layers[nid]].append(nid)
-
         in_flows, out_flows, node_values = _compute_node_flows(self._node_order, in_edges, out_edges)
+
+        # Build augmented layered graph with virtual pass-through nodes for skip-layer links
+        aug_columns: list[list[Any]] = [[] for _ in range(max_layer + 1)]
+        for nid in self._node_order:
+            aug_columns[layers[nid]].append(nid)
+
+        item_values: dict[Any, float] = dict(node_values)
+        aug_in_edges: dict[Any, list[_SegEdge]] = {nid: [] for nid in self._node_order}
+        aug_out_edges: dict[Any, list[_SegEdge]] = {nid: [] for nid in self._node_order}
+        span_edges: list[list[_SegEdge]] = [[] for _ in range(max_layer)]
+        link_virtuals: dict[int, list[_VirtualNode]] = {}
+        link_by_index: dict[int, _LinkSpec] = {lnk.index: lnk for lnk in self._links}
+
+        for link in self._links:
+            c_src = layers[link.source]
+            c_dst = layers[link.target]
+            if c_dst - c_src > 1 and link.value > 0:
+                v_chain = [_VirtualNode(link.index, c) for c in range(c_src + 1, c_dst)]
+                link_virtuals[link.index] = v_chain
+                for vn in v_chain:
+                    aug_columns[vn.layer].append(vn)
+                    item_values[vn] = link.value
+                    aug_in_edges[vn] = []
+                    aug_out_edges[vn] = []
+                chain = [link.source, *v_chain, link.target]
+                for c_off, (u, v) in enumerate(zip(chain[:-1], chain[1:])):
+                    seg = _SegEdge(u, v, link.value, link.index)
+                    aug_out_edges[u].append(seg)
+                    aug_in_edges[v].append(seg)
+                    span_edges[c_src + c_off].append(seg)
+            else:
+                link_virtuals[link.index] = []
+                seg = _SegEdge(link.source, link.target, link.value, link.index)
+                aug_out_edges[link.source].append(seg)
+                aug_in_edges[link.target].append(seg)
+                if c_dst - c_src == 1:
+                    span_edges[c_src].append(seg)
 
         window_box = getattr(self, "windowBox", None)
         if window_box is None:
@@ -604,15 +1069,21 @@ class Sankey(Window):
         plot_h = max(1.0, float(y_top - y_bot))
 
         node_w = min(float(self.getAttr("nodeWidth")), plot_w * 0.25)
+        if max_layer > 0:
+            node_w = min(node_w, plot_w * 0.45 / (max_layer + 1))
         node_gap = float(self.getAttr("nodeGap"))
-        px_per_unit = _compute_px_scale(columns, node_values, plot_h, node_gap)
+        min_h = max(4.0, plot_h * 0.01)
+        px_per_unit = _compute_px_scale(aug_columns, item_values, plot_h, node_gap, min_h)
 
-        columns = _order_columns(
-            columns,
+        aug_columns = _order_columns(
+            aug_columns,
             self._nodes,
-            node_values,
-            in_edges,
-            out_edges,
+            item_values,
+            aug_in_edges,
+            aug_out_edges,
+            span_edges,
+            link_by_index,
+            layers,
             sort_mode,
             y_bot,
             plot_h,
@@ -620,12 +1091,28 @@ class Sankey(Window):
             px_per_unit,
         )
 
-        # Resolve node rectangles
-        node_boxes: dict[Any, dict[str, float]] = {}
-        col_x_centers: dict[int, float] = {}
-        min_h = max(4.0, plot_h * 0.01)
+        columns = [[item for item in col if not isinstance(item, _VirtualNode)] for col in aug_columns]
 
-        for col_idx, col in enumerate(columns):
+        item_cy, item_h = self._relax_column_ys(
+            aug_columns,
+            item_values,
+            aug_in_edges,
+            aug_out_edges,
+            px_per_unit,
+            y_bot,
+            y_top,
+            plot_h,
+            node_gap,
+            min_h,
+        )
+
+        # Resolve column x-coordinates and node rectangles / virtual waypoints
+        node_boxes: dict[Any, dict[str, float]] = {}
+        item_boxes: dict[Any, dict[str, float]] = {}
+        col_x_centers: dict[int, float] = {}
+        col_x_bounds: dict[int, tuple[float, float]] = {}
+
+        for col_idx, col in enumerate(aug_columns):
             if max_layer == 0:
                 x0 = x_left + (plot_w - node_w) / 2.0
             else:
@@ -633,58 +1120,82 @@ class Sankey(Window):
             x0_n = round(x0)
             x1_n = max(x0_n + 1, round(x0 + node_w))
             col_x_centers[col_idx] = (x0_n + x1_n) / 2.0
+            col_x_bounds[col_idx] = (float(x0_n), float(x1_n))
 
-            if not col:
-                continue
+            for item in col:
+                cy = item_cy[item]
+                h = item_h[item]
+                if isinstance(item, _VirtualNode):
+                    y0_f = cy - h / 2.0
+                    y1_f = cy + h / 2.0
+                    item_boxes[item] = {
+                        "x0": float(x0_n),
+                        "y0": y0_f,
+                        "x1": float(x1_n),
+                        "y1": y1_f,
+                        "cy": cy,
+                        "h": h,
+                        "col": col_idx,
+                    }
+                else:
+                    y1_n = round(cy + h / 2.0)
+                    y0_n = min(y1_n - 1, round(cy - h / 2.0))
+                    box = {
+                        "x0": float(x0_n),
+                        "y0": float(y0_n),
+                        "x1": float(x1_n),
+                        "y1": float(y1_n),
+                        "cy": (y0_n + y1_n) / 2.0,
+                        "h": float(y1_n - y0_n),
+                        "col": col_idx,
+                    }
+                    node_boxes[item] = box
+                    item_boxes[item] = box
 
-            heights, eff_gap, total_h = _column_heights_and_gap(
-                col, node_values, px_per_unit, plot_h, node_gap, min_h
-            )
-            y_cursor = y_bot + (plot_h + total_h) / 2.0
+        # Resolve link ports along node edges (ordered top-to-bottom by adjacent-column hop cy)
+        link_ports: dict[int, dict[str, Any]] = {}
+        for lnk in self._links:
+            v_chain = link_virtuals[lnk.index]
+            link_ports[lnk.index] = {
+                "waypoints": [
+                    (item_boxes[vn]["x0"], item_boxes[vn]["x1"], item_boxes[vn]["y0"], item_boxes[vn]["y1"])
+                    for vn in v_chain
+                ],
+                "src_col": layers[lnk.source],
+                "dst_col": layers[lnk.target],
+            }
 
-            for nid, h in zip(col, heights):
-                y1_n = round(y_cursor)
-                y0_n = min(y1_n - 1, round(y_cursor - h))
-                node_boxes[nid] = {
-                    "x0": float(x0_n),
-                    "y0": float(y0_n),
-                    "x1": float(x1_n),
-                    "y1": float(y1_n),
-                    "cy": (y0_n + y1_n) / 2.0,
-                    "h": float(y1_n - y0_n),
-                    "col": col_idx,
-                }
-                y_cursor -= h + eff_gap
-
-        # Resolve link ports along node edges (ordered top-to-bottom by neighbor cy)
-        link_ports: dict[int, dict[str, float]] = {}
         for nid in self._node_order:
             if nid not in node_boxes:
                 continue
             box = node_boxes[nid]
             node_val = node_values[nid]
 
-            outs = sorted(
-                out_edges[nid],
-                key=lambda lnk: (-node_boxes[lnk.target]["cy"], lnk.index),
-            )
+            def _next_hop_cy(lnk: _LinkSpec) -> float:
+                v_chain = link_virtuals[lnk.index]
+                hop = v_chain[0] if v_chain else lnk.target
+                return item_boxes[hop]["cy"]
+
+            def _prev_hop_cy(lnk: _LinkSpec) -> float:
+                v_chain = link_virtuals[lnk.index]
+                hop = v_chain[-1] if v_chain else lnk.source
+                return item_boxes[hop]["cy"]
+
+            outs = sorted(out_edges[nid], key=lambda lnk: (-_next_hop_cy(lnk), lnk.index))
             cursor = box["y1"]
             for lnk in outs:
                 lh = box["h"] * (lnk.value / node_val) if node_val > 0 else 0.0
-                port = link_ports.setdefault(lnk.index, {})
+                port = link_ports[lnk.index]
                 port["x0"] = box["x1"]
                 port["y0_top"] = cursor
                 port["y0_bot"] = cursor - lh
                 cursor -= lh
 
-            ins = sorted(
-                in_edges[nid],
-                key=lambda lnk: (-node_boxes[lnk.source]["cy"], lnk.index),
-            )
+            ins = sorted(in_edges[nid], key=lambda lnk: (-_prev_hop_cy(lnk), lnk.index))
             cursor = box["y1"]
             for lnk in ins:
                 lh = box["h"] * (lnk.value / node_val) if node_val > 0 else 0.0
-                port = link_ports.setdefault(lnk.index, {})
+                port = link_ports[lnk.index]
                 port["x1"] = box["x0"]
                 port["y1_top"] = cursor
                 port["y1_bot"] = cursor - lh
@@ -695,8 +1206,12 @@ class Sankey(Window):
             "max_layer": max_layer,
             "node_boxes": node_boxes,
             "node_values": node_values,
+            "in_edges": in_edges,
+            "out_edges": out_edges,
             "col_x_centers": col_x_centers,
+            "col_x_bounds": col_x_bounds,
             "link_ports": link_ports,
+            "y_bot": y_bot,
             "y_top": y_top,
             "x_left": x_left,
             "plot_w": plot_w,
@@ -760,15 +1275,19 @@ class Sankey(Window):
         link_label_batch: shapes.Batch,
         text_color: tuple,
         font_size: int,
+        avoid_boxes: Sequence[tuple[float, float, float, float]] = (),
     ) -> None:
         curvature = max(0.0, min(1.0, float(self.getAttr("curvature"))))
         show_link_values = bool(self.getAttr("showLinkValues"))
         value_format = self.getAttr("valueFormat")
+        link_font_size = max(10, int(font_size * 0.8))
+        span_label_groups: dict[int, list[dict]] = {}
 
         for link, color in zip(self._links, link_colors):
             if link.value <= 0:
                 continue
             p = layout["link_ports"][link.index]
+            waypoints = p.get("waypoints", ())
             cmds = _ribbon_commands(
                 p["x0"],
                 p["y0_bot"],
@@ -777,18 +1296,84 @@ class Sankey(Window):
                 p["y1_bot"],
                 p["y1_top"],
                 curvature,
+                waypoints=waypoints,
             )
             shapes.Path(cmds, color=color, batch=ribbon_batch)
 
             if show_link_values or link.label is not None:
                 lbl_text = link.label if link.label is not None else _format_flow_value(link.value, value_format)
-                mx = (p["x0"] + p["x1"]) / 2.0
-                my = ((p["y0_bot"] + p["y0_top"]) / 2.0 + (p["y1_bot"] + p["y1_top"]) / 2.0) / 2.0
+                if waypoints:
+                    # Place link label inside the middle inter-column span rather than over a node column
+                    seg_points = [
+                        (p["x0"], p["y0_bot"], p["y0_top"]),
+                        *[
+                            edge_pt
+                            for wx0, wx1, wy_bot, wy_top in waypoints
+                            for edge_pt in ((wx0, wy_bot, wy_top), (wx1, wy_bot, wy_top))
+                        ],
+                        (p["x1"], p["y1_bot"], p["y1_top"]),
+                    ]
+                    num_spans = len(waypoints) + 1
+                    mid_span = num_spans // 2
+                    sx0, sy0_b, sy0_t = seg_points[2 * mid_span]
+                    sx1, sy1_b, sy1_t = seg_points[2 * mid_span + 1]
+                    mx = (sx0 + sx1) / 2.0
+                    my = ((sy0_b + sy0_t) / 2.0 + (sy1_b + sy1_t) / 2.0) / 2.0
+                    span_key = p["src_col"] + mid_span
+                else:
+                    mx = (p["x0"] + p["x1"]) / 2.0
+                    my = ((p["y0_bot"] + p["y0_top"]) / 2.0 + (p["y1_bot"] + p["y1_top"]) / 2.0) / 2.0
+                    span_key = p["src_col"]
+
+                probe = Text(lbl_text, 0, 0, fontSize=link_font_size, color=text_color)
+                span_label_groups.setdefault(span_key, []).append(
+                    {"text": lbl_text, "cx": mx, "cy": my, "w": probe.width, "h": probe.height}
+                )
+
+        min_lbl_gap = max(4.0, link_font_size * 0.15)
+        h_gap = max(4.0, link_font_size * 0.2)
+        y_bot, y_top = layout["y_bot"], layout["y_top"]
+        for entries in span_label_groups.values():
+            # Nudge link labels away from horizontally overlapping node labels before resolving group spacing
+            for idx, entry in enumerate(entries):
+                for ox, oy, ow, oh in avoid_boxes:
+                    if abs(entry["cx"] - ox) < (entry["w"] + ow) / 2.0 + h_gap:
+                        if abs(entry["cy"] - oy) < (entry["h"] + oh) / 2.0 + min_lbl_gap:
+                            up_y = oy + (oh + entry["h"]) / 2.0 + min_lbl_gap
+                            dn_y = oy - (oh + entry["h"]) / 2.0 - min_lbl_gap
+                            up_clear = up_y + entry["h"] / 2.0 <= y_top and not any(
+                                j != idx
+                                and abs(other["cx"] - entry["cx"]) < (other["w"] + entry["w"]) / 2.0 + h_gap
+                                and abs(other["cy"] - up_y) < (other["h"] + entry["h"]) / 2.0 + min_lbl_gap
+                                for j, other in enumerate(entries)
+                            )
+                            dn_clear = dn_y - entry["h"] / 2.0 >= y_bot and not any(
+                                j != idx
+                                and abs(other["cx"] - entry["cx"]) < (other["w"] + entry["w"]) / 2.0 + h_gap
+                                and abs(other["cy"] - dn_y) < (other["h"] + entry["h"]) / 2.0 + min_lbl_gap
+                                for j, other in enumerate(entries)
+                            )
+                            if up_clear:
+                                entry["cy"] = up_y
+                            elif dn_clear:
+                                entry["cy"] = dn_y
+                            elif up_y + entry["h"] / 2.0 <= y_top:
+                                entry["cy"] = up_y
+                            else:
+                                entry["cy"] = dn_y
+
+            _nudge_label_positions(
+                entries,
+                min_gap=min_lbl_gap,
+                y_min=y_bot,
+                y_max=y_top,
+            )
+            for entry in entries:
                 Text(
-                    lbl_text,
-                    mx,
-                    my,
-                    fontSize=max(10, int(font_size * 0.8)),
+                    entry["text"],
+                    entry["cx"],
+                    entry["cy"],
+                    fontSize=link_font_size,
                     color=text_color,
                     batch=link_label_batch,
                 )
@@ -834,9 +1419,21 @@ class Sankey(Window):
         max_layer = layout["max_layer"]
         node_values = layout["node_values"]
         node_boxes = layout["node_boxes"]
+        columns = layout["columns"]
+        in_edges = layout["in_edges"]
+        out_edges = layout["out_edges"]
+
+        def _hits_col_nodes(target_col: int, x_lo: float, x_hi: float, y_lo: float, y_hi: float) -> bool:
+            if target_col < 0 or target_col > max_layer:
+                return False
+            for other_nid in columns[target_col]:
+                nb = node_boxes[other_nid]
+                if x_hi > nb["x0"] and x_lo < nb["x1"] and y_hi > nb["y0"] and y_lo < nb["y1"]:
+                    return True
+            return False
 
         label_groups: dict[tuple[int, str], list[dict]] = {}
-        for col_idx, col in enumerate(layout["columns"]):
+        for col_idx, col in enumerate(columns):
             for nid in col:
                 spec = self._nodes[nid]
                 base = spec.label if spec.label is not None else str(nid)
@@ -845,10 +1442,32 @@ class Sankey(Window):
                     if show_values
                     else base
                 )
-                side = ("left" if (col_idx == 0 and max_layer > 0) else "right") if label_pos_mode in ("auto", "outside") else label_pos_mode
                 box = node_boxes[nid]
                 probe = Text(label_str, 0, 0, fontSize=font_size, color=text_color)
                 lw, lh = probe.width, probe.height
+
+                if label_pos_mode == "auto":
+                    if col_idx == 0 and max_layer > 0:
+                        side = "left"
+                    elif col_idx == max_layer:
+                        side = "right"
+                    else:
+                        prefer_left = (not in_edges[nid]) and bool(out_edges[nid])
+                        y_lo, y_hi = box["cy"] - lh / 2.0, box["cy"] + lh / 2.0
+                        right_hits = _hits_col_nodes(
+                            col_idx + 1, box["x1"] + label_gap, box["x1"] + label_gap + lw, y_lo, y_hi
+                        )
+                        left_hits = _hits_col_nodes(
+                            col_idx - 1, box["x0"] - label_gap - lw, box["x0"] - label_gap, y_lo, y_hi
+                        )
+                        if prefer_left:
+                            side = "right" if (left_hits and not right_hits) else "left"
+                        else:
+                            side = "left" if (right_hits and not left_hits) else "right"
+                elif label_pos_mode == "outside":
+                    side = "left" if (col_idx == 0 and max_layer > 0) else "right"
+                else:
+                    side = label_pos_mode
 
                 if side == "left":
                     cx = box["x0"] - label_gap - lw / 2.0
@@ -861,24 +1480,61 @@ class Sankey(Window):
                     ink = text_color
 
                 label_groups.setdefault((col_idx, side), []).append(
-                    {"text": label_str, "cx": cx, "cy": box["cy"], "w": lw, "h": lh, "color": ink}
+                    {
+                        "text": label_str,
+                        "cx": cx,
+                        "cy": box["cy"],
+                        "w": lw,
+                        "h": lh,
+                        "color": ink,
+                        "col": col_idx,
+                        "side": side,
+                    }
                 )
 
-        label_elements: list[Text] = []
+        min_v_gap = max(4.0, font_size * 0.15)
+        outer_entries: list[dict] = []
+        inside_entries: list[dict] = []
         for (_, side), entries in label_groups.items():
             if side != "inside":
-                _nudge_label_positions(entries, min_gap=max(4.0, font_size * 0.15))
-            for entry in entries:
-                label_elements.append(
-                    Text(
-                        entry["text"],
-                        entry["cx"],
-                        entry["cy"],
-                        fontSize=font_size,
-                        color=entry["color"],
-                        batch=label_batch,
-                    )
+                _nudge_label_positions(
+                    entries,
+                    min_gap=min_v_gap,
+                    y_min=layout["y_bot"],
+                    y_max=layout["y_top"],
                 )
+                outer_entries.extend(entries)
+            else:
+                inside_entries.extend(entries)
+
+        # Resolve any 2D overlaps across outer label groups (checking all prior entries
+        # so shifting one label downward also cascades cleanly to labels below it).
+        if len(outer_entries) > 1:
+            h_gap = max(6.0, font_size * 0.25)
+            outer_entries.sort(key=lambda e: (-e["cy"], e["col"]))
+            for i in range(1, len(outer_entries)):
+                cur = outer_entries[i]
+                for j in range(i):
+                    prev = outer_entries[j]
+                    if abs(prev["cx"] - cur["cx"]) < (prev["w"] + cur["w"]) / 2.0 + h_gap:
+                        prev_bot = prev["cy"] - prev["h"] / 2.0
+                        cur_top = cur["cy"] + cur["h"] / 2.0
+                        overlap = cur_top - (prev_bot - min_v_gap)
+                        if overlap > 0:
+                            cur["cy"] -= overlap
+
+        label_elements: list[Text] = []
+        for entry in (*outer_entries, *inside_entries):
+            label_elements.append(
+                Text(
+                    entry["text"],
+                    entry["cx"],
+                    entry["cy"],
+                    fontSize=font_size,
+                    color=entry["color"],
+                    batch=label_batch,
+                )
+            )
         return label_elements
 
     def _render_headers(
@@ -960,9 +1616,21 @@ class Sankey(Window):
         self.addDrawingFunction(link_label_batch, 2)
         self.addDrawingFunction(label_batch, 3)
 
-        self._render_ribbons(layout, link_colors, ribbon_batch, link_label_batch, text_color, font_size)
-        self._render_nodes(layout, node_colors, node_batch)
         label_elements = self._render_labels(layout, node_colors, label_batch, text_color, font_size)
+        avoid_boxes = [
+            (*el.getCenterPos(), float(el.width), float(el.height))
+            for el in label_elements
+        ]
+        self._render_ribbons(
+            layout,
+            link_colors,
+            ribbon_batch,
+            link_label_batch,
+            text_color,
+            font_size,
+            avoid_boxes=avoid_boxes,
+        )
+        self._render_nodes(layout, node_colors, node_batch)
         header_elements = self._render_headers(layout, label_batch, text_color)
 
         # Register protruding bounds after all drawing batches exist in self.shapes
