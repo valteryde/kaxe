@@ -472,3 +472,89 @@ def test_sankey_dense_labels_and_many_columns_no_overlap():
     cl = chain._resolve_layout()
     for idx in range(12):
         assert cl["node_boxes"][f"N{idx}"]["x1"] < cl["node_boxes"][f"N{idx + 1}"]["x0"]
+
+
+@unit()
+def test_sankey_large_font_labels_stay_on_nodes():
+    """Document-sized type must stay on its node instead of being shoved down the column."""
+    from kaxe.core.shapes import Rectangle
+    from kaxe.core.text import Text
+
+    chart = _new_sankey(align="justify", sort="auto")
+    links = [
+        ("Potential released", "Actuator work", 4.25),
+        ("Piston chambers", "Hydraulics", 0.24),
+        ("Other storage", "Hydraulics", 0.04),
+        ("Actuator work", "Hydraulics", 3.73),
+        ("Actuator work", "Kinetic energy", 0.01),
+        ("Actuator work", "Friction", 0.51),
+        ("Hydraulics", "Hydraulic residual", 0.58),
+        ("Hydraulics", "Valve throttling", 3.18),
+        ("Hydraulics", "Piston orifice heat", 0.20),
+        ("Hydraulics", "Tank", 0.05),
+        ("Hydraulics", "Supply return", 0.01),
+    ]
+    for source, target, _value in links:
+        chart.node(source)
+        chart.node(target)
+    for source, target, value in links:
+        chart.add(source, target, value)
+    # adjust(1) on a full page lands near this size; taller than the cases above.
+    chart.style(width=3400, height=1700, fontSize=113, showValues=True, valueFormat="{:.2f} MJ")
+    chart.__bake__()
+
+    rects = []
+    labels = []
+    for shape in chart.shapes:
+        if not hasattr(shape, "objects"):
+            continue
+        for obj in shape.objects:
+            if isinstance(obj, Text):
+                cx, cy = obj.getCenterPos()
+                labels.append((obj.text, cx, cy, float(obj.width), float(obj.height)))
+            elif isinstance(obj, Rectangle) and obj.width < 400:
+                rects.append((obj.x, obj.y, obj.width, obj.height))
+
+    def _box(cx, cy, w, h):
+        return (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+
+    def _overlaps(a, b, slop=1.0):
+        return a[2] > b[0] + slop and a[0] < b[2] - slop and a[3] > b[1] + slop and a[1] < b[3] - slop
+
+    assert labels and rects
+    for i, (text, cx, cy, w, h) in enumerate(labels):
+        box = _box(cx, cy, w, h)
+        gaps = []
+        for rx, ry, rw, rh in rects:
+            dy = abs(cy - (ry + rh / 2.0))
+            if cx < rx:
+                gap = rx - (cx + w / 2.0)
+            else:
+                gap = (cx - w / 2.0) - (rx + rw)
+            if dy <= 2.0 and gap > 0:
+                gaps.append(gap)
+            if _overlaps(box, (rx, ry, rx + rw, ry + rh)):
+                raise AssertionError(f"{text!r} overlaps a node")
+        assert gaps, f"{text!r} is not centered on a node"
+        assert min(gaps) < 80, f"{text!r} sits {min(gaps):.1f}px from its node"
+        for j in range(i + 1, len(labels)):
+            other = labels[j]
+            if _overlaps(box, _box(other[1], other[2], other[3], other[4])):
+                raise AssertionError(f"{text!r} overlaps {other[0]!r}")
+
+    # Flow thickness still follows the values: the 4.25 MJ bar stays much taller than 0.24 MJ.
+    heights = {}
+    for text, cx, cy, w, h in labels:
+        name = text.split(" (")[0]
+        best = None
+        for rx, ry, rw, rh in rects:
+            dy = abs((ry + rh / 2.0) - cy)
+            if cx < rx:
+                gap = rx - (cx + w / 2.0)
+            else:
+                gap = (cx - w / 2.0) - (rx + rw)
+            if dy <= 2.0 and gap > 0 and (best is None or gap < best[0]):
+                best = (gap, rh)
+        assert best is not None, name
+        heights[name] = best[1]
+    assert heights["Potential released"] > heights["Piston chambers"] * 8

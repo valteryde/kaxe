@@ -246,6 +246,87 @@ def _compute_px_scale(
     return 0.0 if math.isinf(scale) else scale
 
 
+def _label_side(mode: str, col_idx: int, max_layer: int) -> str:
+    """Which side of its node a label occupies.
+
+    Outer columns label outward. Inner columns label toward the nearer edge so
+    two fat labels are not forced into the same gap.
+    """
+    if mode not in _VALID_LABEL_POSITIONS:
+        raise ValueError(
+            f"labelPosition must be one of {sorted(_VALID_LABEL_POSITIONS)}, got {mode!r}"
+        )
+    if mode == "inside":
+        return "inside"
+    if mode == "left":
+        return "left"
+    if mode == "right":
+        return "right"
+    if mode == "outside":
+        return "left" if (col_idx == 0 and max_layer > 0) else "right"
+    if max_layer <= 0:
+        return "right"
+    if col_idx <= max_layer / 2.0:
+        return "left"
+    return "right"
+
+
+def _inner_label_gaps(
+    columns: Sequence[Sequence[Any]],
+    sides: dict[Any, str],
+    label_widths: dict[Any, float],
+    label_gap: float,
+    min_link: float,
+) -> list[float]:
+    """Minimum width of each gap between columns so side labels clear the nodes."""
+    gaps: list[float] = []
+    for i in range(len(columns) - 1):
+        right_w = 0.0
+        left_w = 0.0
+        for nid in columns[i]:
+            if sides.get(nid) == "right":
+                right_w = max(right_w, label_widths.get(nid, 0.0))
+        for nid in columns[i + 1]:
+            if sides.get(nid) == "left":
+                left_w = max(left_w, label_widths.get(nid, 0.0))
+        gap = 0.0
+        if right_w:
+            gap += label_gap + right_w
+        if left_w:
+            gap += label_gap + left_w
+        if right_w and left_w:
+            gap += label_gap
+        gaps.append(max(gap, min_link))
+    return gaps
+
+
+def _column_slot_metrics(
+    col: Sequence[Any],
+    item_values: dict[Any, float],
+    px_per_unit: float,
+    gap_plot_height: float,
+    node_gap: float,
+    min_node_height: float,
+    label_heights: dict[Any, float],
+    label_gap_floor: float,
+) -> tuple[list[float], list[float], float, float]:
+    """Flow heights plus the vertical slot each item needs so its label fits.
+
+    Flow thickness stays ``value * px_per_unit``. A short node gets a taller
+    slot so the label centered on it does not cover the next label.
+    """
+    if not col:
+        return [], [], 0.0, 0.0
+    flow, eff_gap, _total = _column_heights_and_gap(
+        col, item_values, px_per_unit, gap_plot_height, node_gap, min_node_height
+    )
+    if label_gap_floor > 0 and any(label_heights.get(item, 0.0) > 0 for item in col):
+        eff_gap = max(eff_gap, label_gap_floor)
+    slots = [max(h, float(label_heights.get(item, 0.0))) for item, h in zip(col, flow)]
+    total = sum(slots) + eff_gap * max(0, len(col) - 1)
+    return flow, slots, eff_gap, total
+
+
 def _resolve_1d_overlaps(
     targets: Sequence[float],
     heights: Sequence[float],
@@ -895,6 +976,25 @@ class Sankey(Window):
             self._stage_titles = list(stages)
         return self
 
+    def _node_label_text(self, nid: Any, node_values: dict[Any, float]) -> str:
+        spec = self._nodes[nid]
+        base = spec.label if spec.label is not None else str(nid)
+        if bool(self.getAttr("showValues")):
+            return f"{base} ({_format_flow_value(node_values[nid], self.getAttr('valueFormat'))})"
+        return base
+
+    def _measure_label_sizes(
+        self,
+        node_values: dict[Any, float],
+        font_size: float,
+    ) -> dict[Any, tuple[float, float]]:
+        fs = max(1, int(font_size))
+        sizes: dict[Any, tuple[float, float]] = {}
+        for nid in self._node_order:
+            probe = Text(self._node_label_text(nid, node_values), 0, 0, fontSize=fs, color=(0, 0, 0, 255))
+            sizes[nid] = (float(probe.width), float(probe.height))
+        return sizes
+
     def _relax_column_ys(
         self,
         ordered: list[list[Any]],
@@ -907,27 +1007,44 @@ class Sankey(Window):
         plot_h: float,
         node_gap: float,
         min_h: float,
+        gap_plot_h: Optional[float] = None,
+        label_heights: Optional[dict[Any, float]] = None,
+        label_gap_floor: float = 0.0,
     ) -> tuple[dict[Any, float], dict[Any, float]]:
         item_cy: dict[Any, float] = {}
         item_h: dict[Any, float] = {}
         col_eff_gaps: list[float] = []
-        col_heights: list[list[float]] = []
+        col_slots: list[list[float]] = []
+        col_flow: list[list[float]] = []
+        if gap_plot_h is None:
+            gap_plot_h = plot_h
+        if label_heights is None:
+            label_heights = {}
 
         for col in ordered:
             if not col:
                 col_eff_gaps.append(0.0)
-                col_heights.append([])
+                col_slots.append([])
+                col_flow.append([])
                 continue
-            heights, eff_gap, total_h = _column_heights_and_gap(
-                col, item_values, px_per_unit, plot_h, node_gap, min_h
+            flow, slots, eff_gap, total_h = _column_slot_metrics(
+                col,
+                item_values,
+                px_per_unit,
+                gap_plot_h,
+                node_gap,
+                min_h,
+                label_heights,
+                label_gap_floor,
             )
             col_eff_gaps.append(eff_gap)
-            col_heights.append(heights)
+            col_slots.append(slots)
+            col_flow.append(flow)
             y_cursor = y_bot + (plot_h + total_h) / 2.0
-            for item, h in zip(col, heights):
+            for item, h, slot_h in zip(col, flow, slots):
                 item_h[item] = h
-                item_cy[item] = y_cursor - h / 2.0
-                y_cursor -= h + eff_gap
+                item_cy[item] = y_cursor - slot_h / 2.0
+                y_cursor -= slot_h + eff_gap
 
         if len(ordered) <= 1:
             return item_cy, item_h
@@ -959,8 +1076,8 @@ class Sankey(Window):
             if not col:
                 return
             targets: list[float] = []
-            heights = col_heights[col_idx]
-            weights = [max(1.0, h) for h in heights]
+            heights = col_slots[col_idx]
+            weights = [max(1.0, h) for h in col_flow[col_idx]]
             for item in col:
                 w_sum = 0.0
                 y_sum = 0.0
@@ -1068,12 +1185,38 @@ class Sankey(Window):
         plot_w = max(1.0, float(x_right - x_left))
         plot_h = max(1.0, float(y_top - y_bot))
 
-        node_w = min(float(self.getAttr("nodeWidth")), plot_w * 0.25)
-        if max_layer > 0:
-            node_w = min(node_w, plot_w * 0.45 / (max_layer + 1))
         node_gap = float(self.getAttr("nodeGap"))
         min_h = max(4.0, plot_h * 0.01)
-        px_per_unit = _compute_px_scale(aug_columns, item_values, plot_h, node_gap, min_h)
+        # Scale from the requested window. Label clearance may grow the canvas
+        # afterwards; it must not stretch the flows.
+        flow_plot_h = plot_h
+        flow_plot_w = plot_w
+        px_per_unit = _compute_px_scale(aug_columns, item_values, flow_plot_h, node_gap, min_h)
+
+        font_size = float(self.getAttr("fontSize") or 0)
+        label_sizes = self._measure_label_sizes(node_values, font_size)
+        label_heights = {nid: size[1] for nid, size in label_sizes.items()}
+        label_widths = {nid: size[0] for nid, size in label_sizes.items()}
+        label_v_gap = max(4.0, font_size * 0.15)
+
+        need_h = 0.0
+        for col in aug_columns:
+            _flow, _slots, _gap, total = _column_slot_metrics(
+                col,
+                item_values,
+                px_per_unit,
+                flow_plot_h,
+                node_gap,
+                min_h,
+                label_heights,
+                label_v_gap,
+            )
+            need_h = max(need_h, total)
+        pad_top = 0.0
+        if need_h > flow_plot_h + 1.0:
+            pad_top = float(math.ceil(need_h - flow_plot_h))
+            plot_h = flow_plot_h + pad_top
+            y_top = y_bot + plot_h
 
         aug_columns = _order_columns(
             aug_columns,
@@ -1086,7 +1229,7 @@ class Sankey(Window):
             layers,
             sort_mode,
             y_bot,
-            plot_h,
+            flow_plot_h,
             node_gap,
             px_per_unit,
         )
@@ -1104,7 +1247,38 @@ class Sankey(Window):
             plot_h,
             node_gap,
             min_h,
+            gap_plot_h=flow_plot_h,
+            label_heights=label_heights,
+            label_gap_floor=label_v_gap,
         )
+
+        label_mode = self.getAttr("labelPosition")
+        label_sides = {
+            nid: _label_side(label_mode, col_idx, max_layer)
+            for col_idx, col in enumerate(columns)
+            for nid in col
+        }
+        label_gap = float(self.getAttr("labelGap"))
+        min_link = max(24.0, min(96.0, flow_plot_w * 0.02))
+        gaps = (
+            _inner_label_gaps(columns, label_sides, label_widths, label_gap, min_link)
+            if max_layer > 0
+            else []
+        )
+        n_cols = max_layer + 1
+        styled_w = min(float(self.getAttr("nodeWidth")), flow_plot_w * 0.25)
+        if n_cols > 1:
+            styled_w = min(styled_w, flow_plot_w * 0.45 / n_cols)
+        gap_sum = sum(gaps)
+        room = plot_w - gap_sum
+        pad_right = 0.0
+        if n_cols > 1 and room < n_cols * 4.0:
+            node_w = min(styled_w, max(4.0, flow_plot_w * 0.02))
+            need_w = gap_sum + node_w * n_cols
+            pad_right = float(math.ceil(max(0.0, need_w - plot_w)))
+            plot_w += pad_right
+            room = plot_w - gap_sum
+        node_w = min(styled_w, room / n_cols) if n_cols else styled_w
 
         # Resolve column x-coordinates and node rectangles / virtual waypoints
         node_boxes: dict[Any, dict[str, float]] = {}
@@ -1112,11 +1286,20 @@ class Sankey(Window):
         col_x_centers: dict[int, float] = {}
         col_x_bounds: dict[int, tuple[float, float]] = {}
 
+        if n_cols <= 1:
+            x_starts = [x_left + (plot_w - node_w) / 2.0]
+        else:
+            extra = max(0.0, plot_w - (node_w * n_cols + gap_sum))
+            share = extra / len(gaps)
+            x_cursor = x_left
+            x_starts = []
+            for gap in gaps:
+                x_starts.append(x_cursor)
+                x_cursor += node_w + gap + share
+            x_starts.append(x_cursor)
+
         for col_idx, col in enumerate(aug_columns):
-            if max_layer == 0:
-                x0 = x_left + (plot_w - node_w) / 2.0
-            else:
-                x0 = x_left + col_idx * (plot_w - node_w) / max_layer
+            x0 = x_starts[col_idx]
             x0_n = round(x0)
             x1_n = max(x0_n + 1, round(x0 + node_w))
             col_x_centers[col_idx] = (x0_n + x1_n) / 2.0
@@ -1215,6 +1398,9 @@ class Sankey(Window):
             "y_top": y_top,
             "x_left": x_left,
             "plot_w": plot_w,
+            "label_sides": label_sides,
+            "pad_top": pad_top,
+            "pad_right": pad_right,
         }
 
     def _resolve_colors(self) -> tuple[dict[Any, tuple], list[tuple]]:
@@ -1409,65 +1595,23 @@ class Sankey(Window):
         font_size: int,
     ) -> list[Text]:
         label_pos_mode = self.getAttr("labelPosition")
-        if label_pos_mode not in _VALID_LABEL_POSITIONS:
-            raise ValueError(
-                f"labelPosition must be one of {sorted(_VALID_LABEL_POSITIONS)}, got {label_pos_mode!r}"
-            )
         label_gap = float(self.getAttr("labelGap"))
-        show_values = bool(self.getAttr("showValues"))
-        value_format = self.getAttr("valueFormat")
         max_layer = layout["max_layer"]
         node_values = layout["node_values"]
         node_boxes = layout["node_boxes"]
         columns = layout["columns"]
-        in_edges = layout["in_edges"]
-        out_edges = layout["out_edges"]
-
-        def _hits_col_nodes(target_col: int, x_lo: float, x_hi: float, y_lo: float, y_hi: float) -> bool:
-            if target_col < 0 or target_col > max_layer:
-                return False
-            for other_nid in columns[target_col]:
-                nb = node_boxes[other_nid]
-                if x_hi > nb["x0"] and x_lo < nb["x1"] and y_hi > nb["y0"] and y_lo < nb["y1"]:
-                    return True
-            return False
+        stored_sides = layout.get("label_sides") or {}
 
         label_groups: dict[tuple[int, str], list[dict]] = {}
         for col_idx, col in enumerate(columns):
             for nid in col:
-                spec = self._nodes[nid]
-                base = spec.label if spec.label is not None else str(nid)
-                label_str = (
-                    f"{base} ({_format_flow_value(node_values[nid], value_format)})"
-                    if show_values
-                    else base
-                )
+                label_str = self._node_label_text(nid, node_values)
                 box = node_boxes[nid]
                 probe = Text(label_str, 0, 0, fontSize=font_size, color=text_color)
                 lw, lh = probe.width, probe.height
-
-                if label_pos_mode == "auto":
-                    if col_idx == 0 and max_layer > 0:
-                        side = "left"
-                    elif col_idx == max_layer:
-                        side = "right"
-                    else:
-                        prefer_left = (not in_edges[nid]) and bool(out_edges[nid])
-                        y_lo, y_hi = box["cy"] - lh / 2.0, box["cy"] + lh / 2.0
-                        right_hits = _hits_col_nodes(
-                            col_idx + 1, box["x1"] + label_gap, box["x1"] + label_gap + lw, y_lo, y_hi
-                        )
-                        left_hits = _hits_col_nodes(
-                            col_idx - 1, box["x0"] - label_gap - lw, box["x0"] - label_gap, y_lo, y_hi
-                        )
-                        if prefer_left:
-                            side = "right" if (left_hits and not right_hits) else "left"
-                        else:
-                            side = "left" if (right_hits and not left_hits) else "right"
-                elif label_pos_mode == "outside":
-                    side = "left" if (col_idx == 0 and max_layer > 0) else "right"
-                else:
-                    side = label_pos_mode
+                side = stored_sides.get(nid)
+                if side is None:
+                    side = _label_side(label_pos_mode, col_idx, max_layer)
 
                 if side == "left":
                     cx = box["x0"] - label_gap - lw / 2.0
@@ -1492,9 +1636,10 @@ class Sankey(Window):
                     }
                 )
 
+        # Labels stay on their node centers. Sliding them down to dodge a neighbor
+        # detaches the name from its bar once the type is larger than the gap.
         min_v_gap = max(4.0, font_size * 0.15)
-        outer_entries: list[dict] = []
-        inside_entries: list[dict] = []
+        placed: list[dict] = []
         for (_, side), entries in label_groups.items():
             if side != "inside":
                 _nudge_label_positions(
@@ -1503,28 +1648,10 @@ class Sankey(Window):
                     y_min=layout["y_bot"],
                     y_max=layout["y_top"],
                 )
-                outer_entries.extend(entries)
-            else:
-                inside_entries.extend(entries)
-
-        # Resolve any 2D overlaps across outer label groups (checking all prior entries
-        # so shifting one label downward also cascades cleanly to labels below it).
-        if len(outer_entries) > 1:
-            h_gap = max(6.0, font_size * 0.25)
-            outer_entries.sort(key=lambda e: (-e["cy"], e["col"]))
-            for i in range(1, len(outer_entries)):
-                cur = outer_entries[i]
-                for j in range(i):
-                    prev = outer_entries[j]
-                    if abs(prev["cx"] - cur["cx"]) < (prev["w"] + cur["w"]) / 2.0 + h_gap:
-                        prev_bot = prev["cy"] - prev["h"] / 2.0
-                        cur_top = cur["cy"] + cur["h"] / 2.0
-                        overlap = cur_top - (prev_bot - min_v_gap)
-                        if overlap > 0:
-                            cur["cy"] -= overlap
+            placed.extend(entries)
 
         label_elements: list[Text] = []
-        for entry in (*outer_entries, *inside_entries):
+        for entry in placed:
             label_elements.append(
                 Text(
                     entry["text"],
@@ -1603,6 +1730,12 @@ class Sankey(Window):
             return
 
         layout = self._resolve_layout()
+        pad_top = int(layout.get("pad_top") or 0)
+        pad_right = int(layout.get("pad_right") or 0)
+        if pad_top or pad_right:
+            # Grow the canvas around the flows. Top and right padding do not
+            # shift coordinates, so nodes and labels stay where they were placed.
+            self.addPaddingCondition(top=pad_top, right=pad_right)
         node_colors, link_colors = self._resolve_colors()
         self._populate_legends(link_colors)
 
