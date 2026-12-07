@@ -144,7 +144,9 @@ Tips for publication figures:
 Suppressing progress output
 ---------------------------
 
-Kaxe logs bake progress to the terminal by default. In Jupyter, logging is automatically reduced. Progress bars appear only when baking takes longer than one second (configurable). To suppress progress bars and info messages globally:
+Saving a plot or a grid can draw a progress line. On a terminal it is a live line that clears when the job finishes: a spinner while baking (``Baking Function2D``), then a bar while pixels or vectors are drawn. A grid uses one bar over its cells (``2/6 LogPlot``) and keeps each cell quiet. The line waits about 0.4 seconds, so a fast figure stays quiet. Jupyter keeps a text bar, which appears after ``jupyterLoadingThreshold`` seconds (default 1).
+
+Nothing is drawn when stderr is not a terminal, except in Jupyter. To suppress progress bars and info messages globally:
 
 .. code-block:: python
 

@@ -10,7 +10,7 @@ from .color import to_rgba
 from .legend import LegendBox
 from .shapes import shapes
 from .svg import SvgDocument, infer_format, is_file_path
-from .progress import make_progress_bar
+from .progress import default_show_progress, make_progress_bar
 from .ipython_display import display_png_bytes, is_notebook, to_png_bytes
 from .styles import assign_series_color, _palette_color_at
 from ..viewer.client import try_show_in_viewer
@@ -87,7 +87,7 @@ def setSetting(**kwargs):
             Useful in notebooks and batch scripts.
         jupyterLoadingThreshold : float
             Seconds before a progress bar appears in Jupyter (default 1.0).
-            Fast plots stay quiet.
+            Fast plots stay quiet. Terminals use a live bar after a shorter delay.
         jupyterDisplayWidth : int
             Width in pixels for inline notebook display (default 800).
 
@@ -149,7 +149,7 @@ class Window(AttrObject):
 
         self.legendbox = LegendBox()
         self.offset = [0,0]
-        self.showProgressBar = terminaltype != "terminal"
+        self.showProgressBar = default_show_progress()
         self.printDebugInfo = True
 
         if settings["removeInfo"]:
@@ -495,51 +495,54 @@ class Window(AttrObject):
         obj.finalize(self)
 
     def __addInnerContent__(self):
-        
-        # finalizeing objects
-        pbar = make_progress_bar(self.showProgressBar, len(self.objects), 'Baking')
-        for obj in self.objects:
-            self.__callFinalizeObject__(obj)
-            pbar.update()
-            self.addDrawingFunction(obj)
-        pbar.close()
+        # One object can be almost the whole wait, so this is a spinner.
+        with make_progress_bar(
+            self.showProgressBar,
+            len(self.objects),
+            'Baking',
+            indeterminate=True,
+        ) as pbar:
+            for obj in self.objects:
+                pbar.set_description('Baking ' + type(obj).__name__)
+                self.__callFinalizeObject__(obj)
+                pbar.update()
+                self.addDrawingFunction(obj)
 
 
     def __pillowPaint__(self, fname=None):
         startTime = time.time()
-        pbar = make_progress_bar(self.showProgressBar, len(self.shapes), 'Decorating')
-
-        winSize = self.width+self.padding[0]+self.padding[2], self.height+self.padding[1]+self.padding[3]
-        bg = to_rgba(self.getAttr('backgroundColor'))
-        if winSize[0] > 0 and winSize[1] > 0:
-            buf = np.empty((winSize[1], winSize[0], 4), dtype=np.uint8)
-            if bg[3] == 255:
-                buf[:, :] = bg
+        with make_progress_bar(self.showProgressBar, len(self.shapes), 'Decorating') as pbar:
+            winSize = self.width+self.padding[0]+self.padding[2], self.height+self.padding[1]+self.padding[3]
+            bg = to_rgba(self.getAttr('backgroundColor'))
+            if winSize[0] > 0 and winSize[1] > 0:
+                buf = np.empty((winSize[1], winSize[0], 4), dtype=np.uint8)
+                if bg[3] == 255:
+                    buf[:, :] = bg
+                else:
+                    buf.fill(0)
+                surface = Image.frombuffer('RGBA', winSize, buf, 'raw', 'RGBA', 0, 1)
+                surface.readonly = 0
+                surface._kaxe_buf = buf
+                if 0 < bg[3] < 255:
+                    background = shapes.Rectangle(0, 0, winSize[0], winSize[1], color=bg)
+                    background.draw(surface)
             else:
-                buf.fill(0)
-            surface = Image.frombuffer('RGBA', winSize, buf, 'raw', 'RGBA', 0, 1)
-            surface.readonly = 0
-            surface._kaxe_buf = buf
-            if 0 < bg[3] < 255:
-                background = shapes.Rectangle(0, 0, winSize[0], winSize[1], color=bg)
-                background.draw(surface)
-        else:
-            surface = Image.new('RGBA', winSize)
-            if bg[3] != 0:
-                background = shapes.Rectangle(0, 0, winSize[0], winSize[1], color=bg) # 10 ms
-                background.draw(surface) # ? ms
+                surface = Image.new('RGBA', winSize)
+                if bg[3] != 0:
+                    background = shapes.Rectangle(0, 0, winSize[0], winSize[1], color=bg) # 10 ms
+                    background.draw(surface) # ? ms
 
-        for shape in self.shapes:
-            shape.draw(surface)
-            pbar.update()
+            for shape in self.shapes:
+                shape.draw(surface)
+                pbar.update()
 
-        if fname is not None:
-            if is_file_path(fname):
-                surface.save(fname)
-            else:
-                surface.save(fname, format="png")
+            if fname is not None:
+                pbar.set_description('Saving')
+                if is_file_path(fname):
+                    surface.save(fname)
+                else:
+                    surface.save(fname, format="png")
 
-        pbar.close()
         if self.printDebugInfo: logging.info('Painted in {}s'.format(str(round(time.time() - startTime, 4))))
         
         return surface
@@ -547,29 +550,28 @@ class Window(AttrObject):
 
     def __svgPaint__(self, fname=None) -> str:
         startTime = time.time()
-        pbar = make_progress_bar(self.showProgressBar, len(self.shapes), 'Decorating SVG')
+        with make_progress_bar(self.showProgressBar, len(self.shapes), 'Decorating SVG') as pbar:
+            winSize = self.width+self.padding[0]+self.padding[2], self.height+self.padding[1]+self.padding[3]
+            doc = SvgDocument(winSize)
 
-        winSize = self.width+self.padding[0]+self.padding[2], self.height+self.padding[1]+self.padding[3]
-        doc = SvgDocument(winSize)
+            if self.getAttr('backgroundColor')[3] != 0:
+                background = shapes.Rectangle(0, 0, winSize[0], winSize[1], color=self.getAttr('backgroundColor'))
+                background.draw(doc)
 
-        if self.getAttr('backgroundColor')[3] != 0:
-            background = shapes.Rectangle(0, 0, winSize[0], winSize[1], color=self.getAttr('backgroundColor'))
-            background.draw(doc)
+            for shape in self.shapes:
+                shape.draw(doc)
+                pbar.update()
 
-        for shape in self.shapes:
-            shape.draw(doc)
-            pbar.update()
+            xml = doc.serialize()
 
-        xml = doc.serialize()
+            if fname is not None:
+                pbar.set_description('Saving')
+                if is_file_path(fname):
+                    with open(fname, 'w', encoding='utf-8') as f:
+                        f.write(xml)
+                else:
+                    fname.write(xml.encode('utf-8'))
 
-        if fname is not None:
-            if is_file_path(fname):
-                with open(fname, 'w', encoding='utf-8') as f:
-                    f.write(xml)
-            else:
-                fname.write(xml.encode('utf-8'))
-
-        pbar.close()
         if self.printDebugInfo: logging.info('Painted SVG in {}s'.format(str(round(time.time() - startTime, 4))))
 
         return xml
@@ -577,22 +579,21 @@ class Window(AttrObject):
 
     def __pdfPaint__(self, fname=None) -> bytes:
         startTime = time.time()
-        pbar = make_progress_bar(self.showProgressBar, len(self.shapes), 'Decorating PDF')
+        with make_progress_bar(self.showProgressBar, len(self.shapes), 'Decorating PDF') as pbar:
+            winSize = self.width+self.padding[0]+self.padding[2], self.height+self.padding[1]+self.padding[3]
+            doc = SvgDocument(winSize)
 
-        winSize = self.width+self.padding[0]+self.padding[2], self.height+self.padding[1]+self.padding[3]
-        doc = SvgDocument(winSize)
+            if self.getAttr('backgroundColor')[3] != 0:
+                background = shapes.Rectangle(0, 0, winSize[0], winSize[1], color=self.getAttr('backgroundColor'))
+                background.draw(doc)
 
-        if self.getAttr('backgroundColor')[3] != 0:
-            background = shapes.Rectangle(0, 0, winSize[0], winSize[1], color=self.getAttr('backgroundColor'))
-            background.draw(doc)
+            for shape in self.shapes:
+                shape.draw(doc)
+                pbar.update()
 
-        for shape in self.shapes:
-            shape.draw(doc)
-            pbar.update()
+            pbar.set_description('Saving')
+            pdf_bytes = doc.to_pdf(fname)
 
-        pdf_bytes = doc.to_pdf(fname)
-
-        pbar.close()
         if self.printDebugInfo: logging.info('Painted PDF in {}s'.format(str(round(time.time() - startTime, 4))))
 
         return pdf_bytes

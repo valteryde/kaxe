@@ -6,6 +6,7 @@ from ..core.window import *
 from ..core.ipython_display import display_png_bytes, is_notebook, to_png_bytes
 from ..viewer.client import try_show_in_viewer
 from ..core.legend import LegendBox
+from ..core.progress import default_show_progress, make_progress_bar
 from ..core.svg import (
     SvgDocument,
     infer_format,
@@ -23,6 +24,12 @@ def _cell_supports_svg(plot) -> bool:
     if plot == XYZPLOT or isinstance(plot, str):
         return False
     return getattr(plot, "supports_vector_export", False)
+
+
+def _cell_label(plot) -> str:
+    if isinstance(plot, str):
+        return plot or "cell"
+    return type(plot).__name__
 
 
 def _grid_has_3d_cells(grid) -> bool:
@@ -78,6 +85,7 @@ class Grid(AttrObject):
         self.__bakedSvg__ = None
         self.__bakedPdf__ = None
         self.laterDraws = []
+        self.showProgressBar = default_show_progress()
 
 
     def help(self):
@@ -188,28 +196,33 @@ class Grid(AttrObject):
         cellWidth, cellHeight = self.width // gridSize[0], self.height // gridSize[1]
 
         gapcol = 0
+        n_cells = sum(len(row) for row in grid)
 
-        for row in grid:
-            for colNum, plot in enumerate(row):
-                self._apply_cell_styles(plot, cellWidth, cellHeight)
+        with make_progress_bar(self.showProgressBar, n_cells, "Grid") as pbar:
+            for row in grid:
+                for colNum, plot in enumerate(row):
+                    pbar.set_description(_cell_label(plot))
+                    self._apply_cell_styles(plot, cellWidth, cellHeight)
 
-                memfile = BytesIO()
-                plot.showProgressBar = False
-                plot.printDebugInfo = False
+                    memfile = BytesIO()
+                    plot.showProgressBar = False
+                    plot.printDebugInfo = False
 
-                if plot == XYZPLOT:
-                    plot.forceWidthHeight = True
+                    if plot == XYZPLOT:
+                        plot.forceWidthHeight = True
 
-                if vector and _cell_supports_svg(plot):
-                    plot.save(memfile, format="svg")
-                else:
-                    plot.save(memfile)
+                    if vector and _cell_supports_svg(plot):
+                        plot.save(memfile, format="svg")
+                    else:
+                        plot.save(memfile)
 
-                plot.__ioBytes = memfile
-                memfile.seek(0)
+                    plot.__ioBytes = memfile
+                    memfile.seek(0)
 
-                if colNum > 0:
-                    gapcol = max(gapcol, plot.padding[0] + row[colNum - 1].padding[2])
+                    if colNum > 0:
+                        gapcol = max(gapcol, plot.padding[0] + row[colNum - 1].padding[2])
+
+                    pbar.update()
 
         gapcol = max(gapcol, self.gridGap[0])
 
