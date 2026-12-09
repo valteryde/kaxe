@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from ..core.shapes import shapes
 from ..core.helper import isRealNumber
 from ..plot import identities
@@ -31,26 +33,21 @@ class SampledCurve2D:
 
     def finalize(self, parent):
         self.lineSegments = [[]]
-        last = None
         for x, y in zip(self.x, self.y):
-            if not (isRealNumber(x) and isRealNumber(y)):
+            if not (isRealNumber(x) and isRealNumber(y) and math.isfinite(x) and math.isfinite(y)):
+                if self.lineSegments[-1]:
+                    self.lineSegments.append([])
                 continue
             px, py = parent.pixel(x, y)
-            if not px or not py:
+            if px is None or py is None or not (math.isfinite(px) and math.isfinite(py)):
+                if self.lineSegments[-1]:
+                    self.lineSegments.append([])
                 continue
-            pt = parent.clamp(px, py)
-            if last is None:
-                last = [px, py]
-                continue
-            if parent.inside(px, py) or parent.inside(*last):
-                self.lineSegments[-1].append(parent.clamp(last[0], last[1]))
-                self.lineSegments[-1].append(pt)
-            else:
-                self.lineSegments.append([])
-            last = [px, py]
+            self.lineSegments[-1].append((px, py))
 
         scale = getattr(parent, "getVisualScale", lambda: 1.0)()
         width = max(1, int(self.thickness * scale))
+        clip_box = list(parent.windowBox)
         for segment in self.lineSegments:
             if len(segment) < 2:
                 continue
@@ -63,6 +60,7 @@ class SampledCurve2D:
                 dashed=self.dashed > 0,
                 dashedDist=self.dashed,
                 dottedDist=self.dotted,
+                clip_box=clip_box,
             )
 
     def draw(self, *args, **kwargs):

@@ -39,15 +39,19 @@ def test_points2d_show_points_false_skips_markers():
 
 @unit()
 def test_points2d_show_points_false_two_points_uses_line():
-    """Two visible points with show_points=False use a single Line."""
+    """Two visible points with show_points=False use one polyline."""
     obj = kaxe.Points2D([0, 10], [0, 10], connect=True, show_points=False)
     _finalize_points2d(obj)
 
     from kaxe.core.shapes import Circle, Line, LineSegment
 
-    assert len(obj.lines) == 1
+    segments = [o for o in obj.batch.objects if isinstance(o, LineSegment)]
+    assert len(obj.lines) == 0
+    assert len(segments) == 1
+    assert len(segments[0].points) == 2
+    assert segments[0].clip_box is not None
     assert not any(isinstance(o, Circle) for o in obj.batch.objects)
-    assert not any(isinstance(o, LineSegment) for o in obj.batch.objects)
+    assert not any(isinstance(o, Line) for o in obj.batch.objects)
 
 
 @unit()
@@ -56,13 +60,14 @@ def test_points2d_connect_scales_default_circles_to_line_width():
     obj = kaxe.Points2D([0, 5, 10], [0, 5, 10], connect=True)
     _finalize_points2d(obj)
 
-    from kaxe.core.shapes import Circle, Line
+    from kaxe.core.shapes import Circle, Line, LineSegment
 
     circles = [o for o in obj.batch.objects if isinstance(o, Circle)]
-    lines = [o for o in obj.batch.objects if isinstance(o, Line)]
+    segments = [o for o in obj.batch.objects if isinstance(o, LineSegment)]
     assert len(circles) == 3
-    assert len(lines) == 2
-    assert circles[0].radius == lines[0].thickness / 2
+    assert len(segments) == 1
+    assert not any(isinstance(o, Line) for o in obj.batch.objects)
+    assert circles[0].radius == segments[0].thickness / 2
 
 
 @unit()
@@ -76,8 +81,12 @@ def test_points2d_show_points_true_draws_markers():
     )
     _finalize_points2d(obj)
 
+    from kaxe.core.shapes import Line, LineSegment
+
     assert len(obj.points) == 3
-    assert len(obj.lines) == 2
+    assert len(obj.lines) == 0
+    assert any(isinstance(o, LineSegment) for o in obj.batch.objects)
+    assert not any(isinstance(o, Line) for o in obj.batch.objects)
 
 
 @unit()

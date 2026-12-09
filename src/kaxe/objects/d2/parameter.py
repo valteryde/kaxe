@@ -122,8 +122,11 @@ class ParametricEquation:
         if parent == identities.XYPLOT:
             scale = getattr(parent, 'getVisualScale', lambda: 1.0)()
             width = max(1, int(self.thickness * scale))
+            clip_box = list(parent.windowBox)
             # piece together linesegments
             for ls in lineSegments:
+                if len(ls) < 2:
+                    continue
                 shapes.LineSegment(
                     [(i[0], i[1]) for i in ls], 
                     color=self.color, 
@@ -132,7 +135,8 @@ class ParametricEquation:
                     dotted=self.dotted > 0,
                     dashed=self.dashed > 0,
                     dashedDist=self.dashed,
-                    dottedDist=self.dotted
+                    dottedDist=self.dotted,
+                    clip_box=clip_box,
                 )
 
             # add tangent

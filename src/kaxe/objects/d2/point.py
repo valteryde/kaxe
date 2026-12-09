@@ -31,13 +31,12 @@ class Points2D:
         If False, point markers are not drawn. With ``connect=True``, only the
         connector polyline is drawn. Default is True.
     dashed : int, optional
-        If greater than 0, connected lines are dashed with the specified pixel
-        spacing between dashes. Dense point sets are resampled to that spacing
-        before rendering. Default is 0.
+        If greater than 0, connected lines are dashed. Each dash and each gap
+        is this many pixels along the clipped path, and a corner that falls
+        inside a dash is kept. Default is 0.
     dotted : int, optional
-        If greater than 0, connected lines are dotted with the specified pixel
-        spacing between dots. Dense point sets are resampled to that spacing
-        before rendering. Default is 0.
+        If greater than 0, connected lines are drawn as dots placed this many
+        pixels apart along the clipped path. Default is 0.
     """
 
     def __init__(self, x, y, color:tuple=None, size:int=None, symbol:str=None, connect:bool=False, lollipop=False, show_points:bool=True, dashed:int=0, dotted:int=0):        
@@ -92,6 +91,23 @@ class Points2D:
         self.supports = [identities.XYPLOT, identities.POLAR, identities.LOGPLOT]
 
     
+    def _pixel_runs(self, parent):
+        """Pixel polylines, including samples outside the axes. None breaks a run."""
+        runs = []
+        run = []
+        for x_val, y_val in zip(self.x, self.y):
+            px, py = parent.pixel(x_val, y_val)
+            if px is None or py is None or not (math.isfinite(px) and math.isfinite(py)):
+                if len(run) >= 2:
+                    runs.append(run)
+                run = []
+                continue
+            run.append((px, py))
+        if len(run) >= 2:
+            runs.append(run)
+        return runs
+
+
     def finalize(self, parent):
         
         # set style 
@@ -100,26 +116,27 @@ class Points2D:
         size = max(1, round(self.size * scale))
         line_width = max(1, int(size * 0.5))
 
-        if self.connect and (self.dashed > 0 or self.dotted > 0):
-            self.__finalizeDashedConnectedLine__(parent, line_width)
-            if not self.show_points:
-                return
+        if self.connect:
+            clip_box = list(parent.windowBox)
+            for run in self._pixel_runs(parent):
+                shapes.LineSegment(
+                    run,
+                    color=self.color,
+                    width=line_width,
+                    batch=self.batch,
+                    dotted=self.dotted > 0,
+                    dashed=self.dashed > 0,
+                    dashedDist=self.dashed,
+                    dottedDist=self.dotted,
+                    clip_box=clip_box,
+                )
 
-        if self.connect and not self.show_points:
-            self.__finalizeConnectedLine__(parent, line_width)
-            return
-
-        pixels = [parent.pixel(x, y) for x, y in zip(self.x, self.y)]
-        n_pts = len(pixels)
-        skip_dist = size if self.symbol else None
-        has_dashes = self.dashed > 0 or self.dotted > 0
         default_radius = line_width / 2 if self.connect else size / 2
-
-        for i, (x, y) in enumerate(pixels):
-            if not parent.inside(x, y):
+        for x_val, y_val in zip(self.x, self.y):
+            x, y = parent.pixel(x_val, y_val)
+            if x is None or y is None or not parent.inside(x, y):
                 continue
 
-            # symbol
             if self.show_points:
                 if self.symbol:
                     symbol = makeSymbolShapes(self.symbol, size, self.color, batch=self.batch)
@@ -130,87 +147,10 @@ class Points2D:
                 else:
                     shapes.Circle(x, y, default_radius, self.color, batch=self.batch)
 
-            # lollipop (lagt til lines)
             if self.lollipop:
                 _, y0 = parent.pixel(x, min(max(0, parent.windowAxis[2]), parent.windowAxis[3]))
                 line = shapes.Line(x, y, x, y0, color=self.color, width=line_width, batch=self.batch, center=True)
                 self.lines.append(line)
-
-            # connect
-            if not self.connect or i == n_pts - 1 or has_dashes:
-                continue
-
-            x1, y1 = pixels[i + 1]
-            if x1 is None or y1 is None or x is None or y is None:
-                continue
-
-            if skip_dist and math.hypot(x1 - x, y1 - y) < skip_dist:
-                continue
-
-            if not parent.inside(x1, y1):
-                continue
-
-            line = shapes.Line(x, y, x1, y1, color=self.color, width=line_width, batch=self.batch, center=True)
-            self.lines.append(line)
-
-
-    def __finalizeConnectedLine__(self, parent, line_width):
-        points = []
-        for x_val, y_val in zip(self.x, self.y):
-            px, py = parent.pixel(x_val, y_val)
-            if px is None or py is None:
-                continue
-            if not parent.inside(px, py):
-                continue
-            points.append(parent.clamp(px, py))
-
-        if len(points) < 2:
-            return
-        if len(points) == 2:
-            x0, y0 = points[0]
-            x1, y1 = points[1]
-            line = shapes.Line(x0, y0, x1, y1, color=self.color, width=line_width, batch=self.batch, center=True)
-            self.lines.append(line)
-            return
-
-        shapes.LineSegment(points, color=self.color, width=line_width, batch=self.batch)
-
-
-    def __finalizeDashedConnectedLine__(self, parent, line_width):
-        points = []
-        for x_val, y_val in zip(self.x, self.y):
-            px, py = parent.pixel(x_val, y_val)
-            if px is None or py is None:
-                continue
-            if not parent.inside(px, py):
-                continue
-            points.append(parent.clamp(px, py))
-
-        if len(points) < 2:
-            return
-
-        spacing = self.dashed if self.dashed > 0 else self.dotted
-        points = resample_polyline(points, spacing)
-
-        if len(points) < 2:
-            return
-        if len(points) == 2:
-            x0, y0 = points[0]
-            x1, y1 = points[1]
-            line = shapes.Line(x0, y0, x1, y1, color=self.color, width=line_width, batch=self.batch, center=True)
-            self.lines.append(line)
-            return
-
-        shapes.LineSegment(
-            points,
-            color=self.color,
-            width=line_width,
-            batch=self.batch,
-            dotted=self.dotted > 0,
-            dashed=self.dashed > 0,
-            dashedDist=self.dashed,
-            dottedDist=self.dotted,
-        )
         
     
     def draw(self, *args, **kwargs):

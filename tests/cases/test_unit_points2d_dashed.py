@@ -65,8 +65,8 @@ def test_resample_polyline_noop_for_invalid_spacing():
 
 
 @unit()
-def test_points2d_dense_dashed_reduces_vertices():
-    """Many collinear points are resampled before dashed LineSegment rendering."""
+def test_points2d_dense_dashed_keeps_polyline():
+    """Dashes are applied at draw time, so the stored polyline keeps every sample."""
     n = 1000
     x = [i * 10 / n for i in range(n)]
     y = [0] * n
@@ -75,20 +75,23 @@ def test_points2d_dense_dashed_reduces_vertices():
 
     segments = _line_segments(obj)
     assert len(segments) == 1
-    assert len(segments[0].points) < n
+    assert len(segments[0].points) == n
     assert segments[0].dashed is True
     assert segments[0].dashedDist == 30
+    assert segments[0].clip_box is not None
 
 
 @unit()
-def test_points2d_sparse_dashed_adds_vertices():
-    """Sparse input is densified along the path for even dash spacing."""
+def test_points2d_sparse_dashed_keeps_endpoints():
+    """A two-point dashed connector stays one clipped polyline."""
     obj = kaxe.Points2D([0, 10], [0, 0], connect=True, show_points=False, dashed=30)
     _finalize_points2d(obj)
 
     segments = _line_segments(obj)
     assert len(segments) == 1
-    assert len(segments[0].points) > 2
+    assert len(segments[0].points) == 2
+    assert segments[0].dashed is True
+    assert segments[0].clip_box is not None
 
 
 @unit()

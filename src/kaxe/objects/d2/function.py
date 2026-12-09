@@ -174,27 +174,30 @@ class Function2D:
         return self.function(x, *self.otherArgs, **self.otherKwargs)
 
 
+    def __breakLine__(self):
+        self.__lastPoint__ = []
+        if self.lineSegments[-1]:
+            self.lineSegments.append([])
+
+
     def __setPoint__(self, x, parent, firstaxisy:Union[int, None]=None, fills:Union[list, None]=None):
         try:
             y = self.function(x, *self.otherArgs, **self.otherKwargs)
-        except Exception as e:
-            #print('Bad value:', x, e)
+        except Exception:
+            self.__breakLine__()
             return
 
-        if not (isRealNumber(x) and isRealNumber(y)):
-            #print('Bad value:', x)
+        if not (isRealNumber(x) and isRealNumber(y) and math.isfinite(x) and math.isfinite(y)):
+            self.__breakLine__()
             return
 
-        px, py = parent.pixel(x,y)
+        px, py = parent.pixel(x, y)
 
-        if not px or not py:
+        if px is None or py is None or not (math.isfinite(px) and math.isfinite(py)):
+            self.__breakLine__()
             return
 
-        if not self.__lastPoint__:
-            self.__lastPoint__ = [px, py]
-            return
-
-        if fills != None:
+        if self.__lastPoint__ and fills is not None:
             # add fill areas under curve
             for x0, x1 in self.fillAreasBorders:
                 if x0 <= x <= x1:
@@ -206,12 +209,9 @@ class Function2D:
                         )
                     )
 
-        if parent.inside(px, py) or parent.inside(*self.__lastPoint__):
-            self.lineSegments[-1].append(parent.clamp(self.__lastPoint__[0], self.__lastPoint__[1]))
-            self.lineSegments[-1].append(parent.clamp(px, py))
-        else:
-            self.lineSegments.append([])
-
+        # Keep the real pixel, including samples outside the axes. LineSegment
+        # clips the stroke to the window instead of pinning the point to a corner.
+        self.lineSegments[-1].append((px, py))
         self.__lastPoint__ = [px, py]
 
 
@@ -259,7 +259,10 @@ class Function2D:
         # piece together linesegments
         scale = getattr(parent, 'getVisualScale', lambda: 1.0)()
         width = max(1, int(self.thickness * scale))
+        clip_box = list(parent.windowBox)
         for segment in self.lineSegments:
+            if len(segment) < 2:
+                continue
             shapes.LineSegment(
                 segment, 
                 color=self.color, 
@@ -268,7 +271,8 @@ class Function2D:
                 dotted=self.dotted > 0,
                 dashed=self.dashed > 0,
                 dashedDist=self.dashed,
-                dottedDist=self.dotted
+                dottedDist=self.dotted,
+                clip_box=clip_box,
             )
 
         # add tangent

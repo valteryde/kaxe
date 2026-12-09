@@ -9,6 +9,7 @@ from .styles import *
 from .helper import *
 from .color import to_rgba
 from .line import blendAlphaMask, drawLineOnPillowImage
+from .stroke import clip_polyline_to_rect, dotted_centers, draw_polyline, split_dashes
 from .svg import SvgDocument
 import os
 import numpy as np
@@ -501,8 +502,8 @@ class Polygon(Shape):
 
 class LineSegment(Shape):
     
-    def __init__(self, points, color:tuple=BLACK, width=1, batch:Batch=None, center:bool=False, dotted=False, dottedDist=30, dashed=False, dashedDist=30, *args, **kwargs):
-        self.points = points
+    def __init__(self, points, color:tuple=BLACK, width=1, batch:Batch=None, center:bool=False, dotted=False, dottedDist=30, dashed=False, dashedDist=30, *args, clip_box=None, **kwargs):
+        self.points = list(points)
         self.x = [x for x,y in self.points]
         self.y = [y for x,y in self.points]
         self.dotted = dotted
@@ -514,6 +515,8 @@ class LineSegment(Shape):
         self.batch = batch
         self.centerAlign = center
         self.offset = [0,0]
+        # Same coordinate space as ``points`` (y-up). ``push`` shifts it via offset.
+        self.clip_box = None if clip_box is None else [float(v) for v in clip_box]
         super().__init__()
         if batch: batch.add(self)
 
@@ -524,81 +527,70 @@ class LineSegment(Shape):
         self.offset[1] += y
 
 
-    def __drawDottedLines__(self, draw:ImageDraw.ImageDraw, pos):
-        
-        # find distance
-        lastPoint = pos[0], pos[1]
-        for i in range(2, len(pos), 2):
-            x, y = pos[i], pos[i+1]
-            dist = np.linalg.norm((lastPoint[0] - x, lastPoint[1] - y))
-            if dist > self.dottedDist:
-                lastPoint = (x,y)
-                draw.circle((x,y), self.thickness, fill=self.color)
+    def _placed_points(self):
+        ox, oy = self.offset
+        return [(x + ox, y + oy) for x, y in self.points]
 
-    
-    def __drawDashedLines__(self, draw:ImageDraw.ImageDraw, pos):
 
-        # find distance
-        lastPoint = pos[0], pos[1]
-        drewLastPoint = False
-        for i in range(2, len(pos), 2):
-            x, y = pos[i], pos[i+1]
-            dist = np.linalg.norm((lastPoint[0] - x, lastPoint[1] - y))
-            if dist > self.dashedDist:
-                
-                if not drewLastPoint: # hvis forrige punkt ikke blev tegnet
-                    draw.line((*lastPoint, x,y), width=self.thickness, fill=self.color)
-                    drewLastPoint = True
-                else:
-                    drewLastPoint = False
-                
-                lastPoint = (x,y)
+    def _placed_clip_box(self):
+        if self.clip_box is None:
+            return None
+        ox, oy = self.offset
+        left, bottom, right, top = self.clip_box
+        return (left + ox, bottom + oy, right + ox, top + oy)
 
 
     def drawPillow(self, surface:Image):
-        #[y0, y1] = flipHorizontal(surface, self.y0, self.y1)
-
-        if len(self.points) <= 2:
-            #print('For få punkter')
+        if self.thickness <= 0 or len(self.points) < 2:
             return
 
-        draw = ImageDraw.Draw(surface)
-        
         h = surface.height
-        ox, oy = self.offset
-        newpos = []
-        for x, y in self.points:
-            newpos.append(x + ox)
-            newpos.append(h - (y + oy))
+        placed = self._placed_points()
+        # Pillow is y-down. windowBox is y-up [left, bottom, right, top].
+        image_points = [(x, h - y) for x, y in placed]
+        clip = self._placed_clip_box()
+        image_clip = None
+        if clip is not None:
+            left, bottom, right, top = clip
+            image_clip = (left, h - top, right, h - bottom)
 
-        if self.dotted:
-            self.__drawDottedLines__(draw, newpos)
-        elif self.dashed:
-            self.__drawDashedLines__(draw, newpos)
-        else:
-            draw.line(newpos, fill=self.color, width=self.thickness, joint="curve")
-            try:
-                draw.circle((newpos[-2], newpos[-1]), self.thickness//2, fill=self.color)
-            except IndexError:
-                pass
-            try:
-                draw.circle((newpos[0], newpos[1]), self.thickness//2, fill=self.color)
-            except IndexError:
-                pass
-
-    def drawSvg(self, doc: SvgDocument):
-        if len(self.points) <= 1:
-            return
-        shifted = [(x + self.offset[0], y + self.offset[1]) for x, y in self.points]
-        doc.add_polyline(
-            shifted,
+        draw_polyline(
+            surface,
+            image_points,
             self.color,
             self.thickness,
-            dotted=self.dotted,
-            dotted_dist=self.dottedDist,
+            image_clip,
             dashed=self.dashed,
             dashed_dist=self.dashedDist,
+            dotted=self.dotted,
+            dotted_dist=self.dottedDist,
         )
+
+    def drawSvg(self, doc: SvgDocument):
+        if self.thickness <= 0 or len(self.points) < 2:
+            return
+        placed = self._placed_points()
+        clip = self._placed_clip_box()
+        subpaths = clip_polyline_to_rect(placed, clip)
+        clip_arg = None if clip is None else list(clip)
+        if self.dotted:
+            for sub in subpaths:
+                for cx, cy in dotted_centers(sub, self.dottedDist):
+                    doc.add_circle(cx, cy, self.thickness, self.color, fill=True, clip_box=clip_arg)
+            return
+        pieces = []
+        if self.dashed:
+            for sub in subpaths:
+                pieces.extend(split_dashes(sub, self.dashedDist))
+        else:
+            pieces = subpaths
+        for piece in pieces:
+            doc.add_polyline(
+                piece,
+                self.color,
+                self.thickness,
+                clip_box=clip_arg,
+            )
 
 
 class Arc(Shape):

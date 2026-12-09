@@ -72,12 +72,21 @@ class SvgDocument:
         return flip_y(y, self._height)
 
     def add_element(self, tag: str, attribs: dict[str, Any]) -> ET.Element:
-        el = ET.Element(
+        el = self._make_element(tag, attribs)
+        self._elements.append(el)
+        return el
+
+    def _make_element(self, tag: str, attribs: dict[str, Any]) -> ET.Element:
+        return ET.Element(
             f"{{{SVG_NS}}}{tag}",
             {k: str(v) for k, v in attribs.items() if v is not None},
         )
-        self._elements.append(el)
-        return el
+
+    def _place(self, element: ET.Element, clip_box=None) -> None:
+        if clip_box is not None:
+            self.append_clipped(element, clip_box)
+        else:
+            self._elements.append(element)
 
     def get_clip_id(self, box_ltrb) -> str:
         """Return a stable clip-path id for a kaxe [left, top, right, bottom] box."""
@@ -188,6 +197,7 @@ class SvgDocument:
         *,
         fill: bool = True,
         stroke_width: float = 5,
+        clip_box=None,
     ) -> None:
         attribs = {
             "cx": str(cx),
@@ -200,7 +210,7 @@ class SvgDocument:
             attribs["fill"] = "none"
             _apply_color(attribs, color, stroke=True)
             attribs["stroke-width"] = str(stroke_width)
-        self.add_element("circle", attribs)
+        self._place(self._make_element("circle", attribs), clip_box)
 
     def add_polygon(self, points: list[tuple[float, float]], color: tuple) -> None:
         if len(points) < 3:
@@ -222,18 +232,19 @@ class SvgDocument:
         dotted_dist: float = 30,
         dashed: bool = False,
         dashed_dist: float = 30,
+        clip_box=None,
     ) -> None:
         if len(points) < 2:
             return
 
         if dotted:
-            self._add_dotted_polyline(points, color, width, dotted_dist)
+            self._add_dotted_polyline(points, color, width, dotted_dist, clip_box=clip_box)
             return
 
         svg_points = [(x, self.flip_y(y)) for x, y in points]
 
         if dashed:
-            self._add_dashed_polyline(points, color, width, dashed_dist)
+            self._add_dashed_polyline(points, color, width, dashed_dist, clip_box=clip_box)
             return
 
         parts = [f"{x},{y}" for x, y in svg_points]
@@ -245,7 +256,7 @@ class SvgDocument:
             "stroke-linejoin": "round",
         }
         _apply_color(attribs, color, stroke=True)
-        self.add_element("polyline", attribs)
+        self._place(self._make_element("polyline", attribs), clip_box)
 
     def _add_dotted_polyline(
         self,
@@ -253,13 +264,14 @@ class SvgDocument:
         color: tuple,
         width: float,
         dot_dist: float,
+        clip_box=None,
     ) -> None:
         last = points[0]
         for point in points[1:]:
             dist = math.hypot(point[0] - last[0], point[1] - last[1])
             if dist > dot_dist:
                 last = point
-                self.add_circle(last[0], last[1], width, color, fill=True)
+                self.add_circle(last[0], last[1], width, color, fill=True, clip_box=clip_box)
 
     def _add_dashed_polyline(
         self,
@@ -267,6 +279,7 @@ class SvgDocument:
         color: tuple,
         width: float,
         dash_dist: float,
+        clip_box=None,
     ) -> None:
         drew = False
         last = points[0]
@@ -274,7 +287,12 @@ class SvgDocument:
             dist = math.hypot(point[0] - last[0], point[1] - last[1])
             if dist > dash_dist:
                 if not drew:
-                    self.add_line(last[0], last[1], point[0], point[1], color, width)
+                    self.add_polyline(
+                        [last, point],
+                        color,
+                        width,
+                        clip_box=clip_box,
+                    )
                     drew = True
                 else:
                     drew = False
