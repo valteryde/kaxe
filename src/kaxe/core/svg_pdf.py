@@ -359,7 +359,6 @@ class _PdfBuilder:
             Rect,
             String,
         )
-        from reportlab.lib.utils import ImageReader
 
         tag = _local_tag(el.tag)
         opacity = _attr(el, "opacity")
@@ -493,9 +492,12 @@ class _PdfBuilder:
             href = _attr(el, "href") or _attr(el, f"{{{XLINK_NS}}}href")
             if not href or not href.startswith("data:image"):
                 return
-            header, encoded = href.split(",", 1)
-            raw = base64.b64decode(encoded)
-            img = Image.open(io.BytesIO(raw))
+            _header, encoded = href.split(",", 1)
+            # Graphics Image.path must be a filename or a Pillow image.
+            # ImageReader has no .mode, so renderPDF.drawImage falls through
+            # to os.path.exists and raises TypeError.
+            img = Image.open(io.BytesIO(base64.b64decode(encoded)))
+            img.load()
             x = _parse_float(_attr(el, "x"))
             y = _parse_float(_attr(el, "y"))
             w = _parse_float(_attr(el, "width"), img.width)
@@ -510,7 +512,7 @@ class _PdfBuilder:
                     min(y0, y1),
                     abs(x1 - x0),
                     abs(y1 - y0),
-                    path=ImageReader(io.BytesIO(raw)),
+                    path=img,
                 )
                 self._add(rl_img)
 
@@ -526,7 +528,7 @@ class _PdfBuilder:
                             min(y0, y1),
                             abs(x1 - x0),
                             abs(y1 - y0),
-                            path=ImageReader(io.BytesIO(raw)),
+                            path=img,
                         )
                     )
                 return

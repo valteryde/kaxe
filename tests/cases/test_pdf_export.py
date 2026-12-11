@@ -131,6 +131,67 @@ def test_pdf_grid_2x2():
     assert len(data) > 1000
 
 
+def _plot_with_colorscale():
+    plot = kaxe.BoxedPlot([0, 10, 0, 10])
+    plot.add(kaxe.Function2D(lambda x: x))
+    plot.add(kaxe.ColorScale(1, 8, title="Boosters"))
+    plot.showProgressBar = False
+    plot.printDebugInfo = False
+    return plot
+
+
+def _pdf_has_inline_image(data: bytes) -> bool:
+    """True when a decoded page stream contains a ReportLab inline image."""
+    if b"BI /W" in data:
+        return True
+    import re
+    import zlib
+
+    from reportlab.lib.rl_accel import asciiBase85Decode
+
+    pattern = rb"/Filter \[ /ASCII85Decode /FlateDecode \] /Length (\d+)\s*>>\s*stream\s*"
+    for match in re.finditer(pattern, data):
+        start = match.end()
+        raw = data[start:start + int(match.group(1))]
+        try:
+            decoded = zlib.decompress(asciiBase85Decode(raw))
+        except Exception:
+            continue
+        if b"BI /W" in decoded:
+            return True
+    return False
+
+
+@unit()
+def test_pdf_colorscale():
+    if _skip_without_reportlab():
+        return
+
+    buf = BytesIO()
+    _plot_with_colorscale().save(buf, format="pdf")
+    data = buf.getvalue()
+    assert _is_pdf(data)
+    assert _pdf_has_inline_image(data)
+
+
+@unit()
+def test_pdf_grid_colorscale():
+    if _skip_without_reportlab():
+        return
+
+    grid = kaxe.Grid()
+    grid.style(width=800, height=400)
+    grid.showProgressBar = False
+    grid.printDebugInfo = False
+    grid.addRow(_plot_with_colorscale())
+
+    buf = BytesIO()
+    grid.save(buf, format="pdf")
+    data = buf.getvalue()
+    assert _is_pdf(data)
+    assert _pdf_has_inline_image(data)
+
+
 @unit()
 def test_pdf_rotated_axis_title():
     if _skip_without_reportlab():
