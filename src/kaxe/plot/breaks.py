@@ -28,7 +28,7 @@ def _clip_interval(lo: float, hi: float, d0: float, d1: float) -> Optional[Break
     return (float(a), float(b))
 
 
-def readable_shares(weights: Sequence[float], floor: float = 0.28) -> List[float]:
+def readable_shares(weights: Sequence[float], floor: float = 0.20) -> List[float]:
     """Lift very short segments so a plateau is not drawn as a sliver."""
     fracs = [max(float(w), 1e-12) for w in weights]
     total = sum(fracs) or 1.0
@@ -104,7 +104,7 @@ class BrokenScale:
         data_max: float,
         breaks: Sequence[AxisBreak],
         *,
-        default_gap: float = 0.12,
+        default_gap: float = 0.055,
     ):
         d0 = float(min(data_min, data_max))
         d1 = float(max(data_min, data_max))
@@ -303,83 +303,55 @@ class BrokenScale:
         ]
 
 
-# Geometry in units of ``scale``. Slash is taller than it is wide.
-_SLASH_DX = 2.4
-_SLASH_DY = 7.2
-_SLASH_OX = 1.8
-_WAVE_WIDTH = 13.0
-_WAVE_AMP = 6.4
+def mark_extents(gap_px: float, tick_length: float, *, along_is_height: bool) -> Tuple[float, float]:
+    """Screen size of the break symbol: ``(width, height)``.
 
-
-def _along_units(mark: str, vertical: bool) -> float:
-    kind = normalize_mark(mark)
-    if kind == "wave":
-        return _WAVE_WIDTH
-    if vertical:
-        return 2.0 * _SLASH_DY
-    return 2.0 * (_SLASH_DX + _SLASH_OX)
-
-
-def mark_perp_extent(mark: str, scale: float, *, vertical: bool = False) -> float:
-    """How far the mark sticks out from the spine, perpendicular to the axis."""
-    kind = normalize_mark(mark)
-    if kind == "wave":
-        return _WAVE_AMP * scale
-    if vertical:
-        return (_SLASH_DX + _SLASH_OX) * scale
-    return _SLASH_DY * scale
-
-
-def mark_scale(
-    mark: str,
-    gap_px: float,
-    tick_length: float,
-    *,
-    vertical: bool = False,
-    font_size: float = 0.0,
-) -> float:
-    """Fit the mark in the gap, about the size of an axis tick.
-
-    ``font_size`` reserves room so the numbers at the break edges stay clear
-    of the glyph.
+    The symbol straddles the spine. Its half-height stays inside the tick so
+    the numbers remain clear, and its size along the gap stays inside the white.
     """
-    along = _along_units(mark, vertical)
-    from_tick = max(float(tick_length), 12.0) / 7.0
-    reserve = 1.35 * float(font_size or 0.0)
-    usable = max(float(gap_px) - reserve, float(gap_px) * 0.36, 1.0)
-    from_gap = usable * 0.8 / along
-    return max(1.0, min(from_tick, from_gap))
+    tick = max(float(tick_length), 12.0)
+    gap = max(float(gap_px), 1.0)
+    if along_is_height:
+        height = min(tick * 1.15, gap * 0.58)
+        width = height * 0.72
+    else:
+        width = min(tick * 0.92, gap * 0.42)
+        height = min(tick * 1.15, width / 0.72)
+        width = height * 0.72
+    return width, height
 
 
-def slash_segments(cx: float, cy: float, scale: float = 1.0) -> List[Tuple[float, float, float, float]]:
-    dx = _SLASH_DX * scale
-    dy = _SLASH_DY * scale
-    ox = _SLASH_OX * scale
+def slash_segments(cx: float, cy: float, width: float, height: float) -> List[Tuple[float, float, float, float]]:
+    """Two parallel cuts, centered on ``(cx, cy)``, taller than they are wide."""
+    half_h = height / 2.0
+    half_w = width * 0.22
+    sep = width * 0.24
     return [
-        (cx - dx - ox, cy + dy, cx + dx - ox, cy - dy),
-        (cx - dx + ox, cy + dy, cx + dx + ox, cy - dy),
+        (cx - sep - half_w, cy + half_h, cx - sep + half_w, cy - half_h),
+        (cx + sep - half_w, cy + half_h, cx + sep + half_w, cy - half_h),
     ]
 
 
 def wave_path_points(
     cx: float,
     cy: float,
-    scale: float = 1.0,
-    steps: int = 28,
+    along: float,
+    across: float,
+    steps: int = 40,
     *,
     vertical: bool = False,
 ) -> List[Tuple[float, float]]:
-    width = _WAVE_WIDTH * scale
-    amp = _WAVE_AMP * scale
+    """One sine period along the gap, zero at both ends, centered on the spine."""
+    amp = across / 2.0
     pts = []
     for i in range(steps + 1):
         t = i / steps
-        along = (t - 0.5) * width
-        across = math.sin(t * math.pi * 4.0) * amp
+        a = (t - 0.5) * along
+        b = math.sin(t * math.pi * 2.0) * amp
         if vertical:
-            pts.append((cx + across, cy + along))
+            pts.append((cx + b, cy + a))
         else:
-            pts.append((cx + along, cy + across))
+            pts.append((cx + a, cy + b))
     return pts
 
 
@@ -391,31 +363,34 @@ def draw_break_mark(
     *,
     color,
     width: float,
-    scale: float = 1.0,
-    z: int = 4,
+    along: float,
+    across: float,
+    z: int = 5,
     vertical: bool = False,
 ) -> None:
     mark = normalize_mark(mark)
     if mark == "wave":
-        pts = wave_path_points(cx, cy, scale=scale, vertical=vertical)
+        pts = wave_path_points(cx, cy, along, across, vertical=vertical)
         for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
             parent.addDrawingFunction(
                 shapes.Line(x0, y0, x1, y1, color=color, width=width),
                 z,
             )
         return
-    for x0, y0, x1, y1 in slash_segments(cx, cy, scale=scale):
+    if vertical:
+        segments = slash_segments(cx, cy, across, along)
+    else:
+        segments = slash_segments(cx, cy, along, across)
+    for x0, y0, x1, y1 in segments:
         parent.addDrawingFunction(
             shapes.Line(x0, y0, x1, y1, color=color, width=width),
             z,
         )
 
 
-def draw_gap_mask(parent, x0: float, y0: float, x1: float, y1: float, color, z: int = 3) -> None:
+def draw_gap_mask(parent, x0: float, y0: float, x1: float, y1: float, color, z: int = 3, pad: float = 2.0) -> None:
     left, right = sorted((x0, x1))
     bottom, top = sorted((y0, y1))
-    # Slightly enlarge so hairlines under the gap disappear.
-    pad = 1.0
     parent.addDrawingFunction(
         shapes.Rectangle(
             left - pad,

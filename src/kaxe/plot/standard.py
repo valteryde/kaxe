@@ -17,8 +17,7 @@ from .breaks import (
     BrokenScale,
     draw_break_mark,
     draw_gap_mask,
-    mark_perp_extent,
-    mark_scale,
+    mark_extents,
 )
 
 XYPLOT = 'xy'
@@ -157,9 +156,9 @@ class Plot(Window):
             Relative widths of the visible segments around the breaks. Length
             must equal one more than the number of x-breaks after this call.
         gap : float, optional
-            Fraction of the axis reserved for each break (default 0.12).
+            Fraction of the axis reserved for each break (default 0.055).
             Omitted ``widths`` still follow the data, but a short piece is
-            given at least about a quarter of the axis so it stays readable.
+            given enough width for its labels.
 
         Examples
         --------
@@ -385,8 +384,12 @@ class Plot(Window):
                 continue
             markers.append({"text": koundTeX(edge), "pos": edge, "style": []})
         markers.sort(key=lambda m: m["pos"])
-        if len(markers) <= 2 or pixel_len <= 0:
-            return markers
+        if len(markers) <= 2 or pixel_len <= 0 or pixel_len < float(font) * 5.2:
+            edges = []
+            for edge in (markers[0], markers[-1]):
+                if not edges or abs(edges[-1]["pos"] - edge["pos"]) > 1e-9:
+                    edges.append(edge)
+            return edges
         span = abs(float(hi) - float(lo)) or 1.0
         min_px = max(float(font) * 2.15, 1.0)
 
@@ -463,6 +466,35 @@ class Plot(Window):
             seen.append(pos)
             unique.append(marker)
         axis.addMarkersToAxis(unique, self)
+        self._nudge_break_labels(axis, scale_map)
+
+    def _nudge_break_labels(self, axis, scale_map: BrokenScale):
+        """Slide numbers at a cut onto their segment so they stay out of the gap."""
+        if not scale_map.has_breaks:
+            return
+        horizontal = axis.numberOnAxisGoalReference == "xNumbers"
+        tol = 1e-6 * max(1.0, abs(scale_map.data_max - scale_map.data_min))
+        for marker in axis.markers:
+            label = getattr(marker, "textLabel", None)
+            if label is None or label.width <= 0 or label.height <= 0:
+                continue
+            sign = 0
+            if abs(marker.x - scale_map.data_max) > tol:
+                for _lo, hi, _c0, _c1 in scale_map.segments:
+                    if abs(marker.x - hi) <= tol:
+                        sign = -1
+                        break
+            if sign == 0 and abs(marker.x - scale_map.data_min) > tol:
+                for lo, _hi, _c0, _c1 in scale_map.segments:
+                    if abs(marker.x - lo) <= tol:
+                        sign = 1
+                        break
+            if sign == 0:
+                continue
+            if horizontal:
+                label.push(sign * 0.46 * label.width, 0)
+            else:
+                label.push(0, sign * 0.46 * label.height)
 
     def __addInnerContent__(self):
         """Bake zoom insets first (with main content when includeMain), then main content."""
@@ -506,13 +538,9 @@ class Plot(Window):
         axis_color = self.firstAxis.getAttr("axisColor")
         axis_width = max(1, int(self.firstAxis.getAttr("width") or 2))
         tick_length = float(self.getAttr("marker.tickLength") or 15)
-        font = float(self.getAttr("fontSize") or 50)
         left, bottom, right, top = self.windowBox
-
-        def inward(spine, a, b, extent):
-            center = (a + b) / 2.0
-            direction = 1.0 if center >= spine else -1.0
-            return spine + direction * extent
+        # Cover the spine stroke, which is centered on the frame and sticks out of it.
+        bleed = axis_width + 2
 
         def compressed_to_pixel_x(compressed):
             return compressed * self.scale[0] - self.offset[0] + self.padding[0]
@@ -520,52 +548,55 @@ class Plot(Window):
         def compressed_to_pixel_y(compressed):
             return compressed * self.scale[1] - self.offset[1] + self.padding[1]
 
-        # Prefer the real axis spines; also mark the opposite plot-box edge so
-        # BoxedPlot keeps the paired cuts from the design mockups.
+        def hseg(x_a, x_b, y):
+            self.addDrawingFunction(
+                shapes.Line(x_a, y, x_b, y, color=axis_color, width=axis_width),
+                4,
+            )
+
+        def vseg(x, y_a, y_b):
+            self.addDrawingFunction(
+                shapes.Line(x, y_a, x, y_b, color=axis_color, width=axis_width),
+                4,
+            )
+
+        # Real spines, plus the opposite frame edge so the cut is a pair.
         x_axis_y = float(self.firstAxis.startPos[1])
         y_axis_x = float(self.secondAxis.startPos[0])
+        x_far = top if abs(x_axis_y - bottom) <= abs(x_axis_y - top) else bottom
+        y_far = right if abs(y_axis_x - left) <= abs(y_axis_x - right) else left
 
         if x_map is not None and x_map.has_breaks:
             for gap_start, gap_end, gap_mid, mark in x_map.gaps:
                 x0 = compressed_to_pixel_x(gap_start)
                 x1 = compressed_to_pixel_x(gap_end)
-                draw_gap_mask(self, x0, bottom, x1, top, bg, z=3)
+                draw_gap_mask(self, x0, bottom - bleed, x1, top + bleed, bg, z=3, pad=bleed)
                 cx = compressed_to_pixel_x(gap_mid)
-                fitted = mark_scale(mark, abs(x1 - x0), tick_length, font_size=font)
-                # Keep the stroke inside the frame so it is not clipped on the border.
-                extent = mark_perp_extent(mark, fitted) + axis_width * 1.5
-                draw_break_mark(
-                    self, mark, cx, inward(x_axis_y, bottom, top, extent),
-                    color=axis_color, width=axis_width, scale=fitted, z=4,
-                )
-                opposite = top if abs(x_axis_y - bottom) <= abs(x_axis_y - top) else bottom
-                if abs(opposite - x_axis_y) > 1:
+                along, across = mark_extents(abs(x1 - x0), tick_length, along_is_height=False)
+                for spine_y in (x_axis_y, x_far):
+                    hseg(left, x0, spine_y)
+                    hseg(x1, right, spine_y)
                     draw_break_mark(
-                        self, mark, cx, inward(opposite, bottom, top, extent),
-                        color=axis_color, width=axis_width, scale=fitted, z=4,
+                        self, mark, cx, spine_y,
+                        color=axis_color, width=axis_width,
+                        along=along, across=across, z=5,
                     )
 
         if y_map is not None and y_map.has_breaks:
             for gap_start, gap_end, gap_mid, mark in y_map.gaps:
                 y0 = compressed_to_pixel_y(gap_start)
                 y1 = compressed_to_pixel_y(gap_end)
-                draw_gap_mask(self, left, y0, right, y1, bg, z=3)
+                lo_y, hi_y = sorted((y0, y1))
+                draw_gap_mask(self, left - bleed, lo_y, right + bleed, hi_y, bg, z=3, pad=bleed)
                 cy = compressed_to_pixel_y(gap_mid)
-                fitted = mark_scale(
-                    mark, abs(y1 - y0), tick_length, vertical=True, font_size=font,
-                )
-                extent = mark_perp_extent(mark, fitted, vertical=True) + axis_width * 1.5
-                draw_break_mark(
-                    self, mark, inward(y_axis_x, left, right, extent), cy,
-                    color=axis_color, width=axis_width,
-                    scale=fitted, z=4, vertical=True,
-                )
-                opposite = right if abs(y_axis_x - left) <= abs(y_axis_x - right) else left
-                if abs(opposite - y_axis_x) > 1:
+                along, across = mark_extents(abs(y1 - y0), tick_length, along_is_height=True)
+                for spine_x in (y_axis_x, y_far):
+                    vseg(spine_x, bottom, lo_y)
+                    vseg(spine_x, hi_y, top)
                     draw_break_mark(
-                        self, mark, inward(opposite, left, right, extent), cy,
+                        self, mark, spine_x, cy,
                         color=axis_color, width=axis_width,
-                        scale=fitted, z=4, vertical=True,
+                        along=along, across=across, z=5, vertical=True,
                     )
 
     def __bakeZoomInset__(self, zoom):

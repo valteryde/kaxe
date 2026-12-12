@@ -49,7 +49,7 @@ def test_broken_scale_proportional_without_widths():
     left_span = scale.segments[0][3] - scale.segments[0][2]
     right_span = scale.segments[1][3] - scale.segments[1][2]
     assert left_span > right_span
-    assert right_span / (left_span + right_span) >= 0.22
+    assert right_span / (left_span + right_span) >= 0.18
 
 
 @unit()
