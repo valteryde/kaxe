@@ -418,6 +418,22 @@ class Grid(AttrObject):
         return pdf_bytes
 
     
+    def breakx(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        """Forward :meth:`kaxe.Plot.breakx` to every cell that supports it."""
+        for row in self.grid:
+            for plot in row:
+                if hasattr(plot, "breakx"):
+                    plot.breakx(lo, hi, mark=mark, widths=widths, gap=gap)
+        return self
+
+    def breaky(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        """Forward :meth:`kaxe.Plot.breaky` to every cell that supports it."""
+        for row in self.grid:
+            for plot in row:
+                if hasattr(plot, "breaky"):
+                    plot.breaky(lo, hi, mark=mark, widths=widths, gap=gap)
+        return self
+
     def addRow(self, *row:list):
         """
         Adds a row of plots to the grid.

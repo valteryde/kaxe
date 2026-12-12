@@ -98,6 +98,32 @@ def _export_window_extras(window, kind: str) -> dict:
             _export_zoom_inset(z) for z in window.zoom_insets
         ]
 
+    breaks_x = getattr(window, "_breaks_x", None) or []
+    breaks_y = getattr(window, "_breaks_y", None) or []
+    if breaks_x or breaks_y:
+        extras["breaks"] = {
+            "x": [
+                {
+                    "lo": br.lo,
+                    "hi": br.hi,
+                    "mark": br.mark,
+                    "widths": None if br.widths is None else list(br.widths),
+                    "gap": br.gap,
+                }
+                for br in breaks_x
+            ],
+            "y": [
+                {
+                    "lo": br.lo,
+                    "hi": br.hi,
+                    "mark": br.mark,
+                    "widths": None if br.widths is None else list(br.widths),
+                    "gap": br.gap,
+                }
+                for br in breaks_y
+            ],
+        }
+
     return extras
 
 
@@ -208,6 +234,25 @@ def _apply_window_extras(plot, kind: str, win_data: dict) -> None:
 
     for zdata in win_data.get("zoom_insets", []):
         _import_zoom_inset(plot, zdata)
+
+    breaks = win_data.get("breaks") or {}
+    if hasattr(plot, "breakx"):
+        for br in breaks.get("x", []):
+            plot.breakx(
+                br["lo"],
+                br["hi"],
+                mark=br.get("mark", "slash"),
+                widths=br.get("widths"),
+                gap=br.get("gap"),
+            )
+        for br in breaks.get("y", []):
+            plot.breaky(
+                br["lo"],
+                br["hi"],
+                mark=br.get("mark", "slash"),
+                widths=br.get("widths"),
+                gap=br.get("gap"),
+            )
 
 
 def _import_zoom_inset(plot, zdata: dict) -> None:

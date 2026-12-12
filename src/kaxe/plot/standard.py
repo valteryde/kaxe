@@ -11,6 +11,7 @@ import logging
 from ..core.axis import *
 from .zoom import ZoomInset
 from .zoom_connector import connector_placement, compute_render_scale
+from .breaks import AxisBreak, BrokenScale, draw_break_mark, draw_gap_mask
 
 XYPLOT = 'xy'
 
@@ -82,6 +83,11 @@ class Plot(Window):
         self._last_rel_ya = 0.0
         self._last_rel_yb = 0.0
 
+        self._breaks_x = []
+        self._breaks_y = []
+        self._x_break_scale = None
+        self._y_break_scale = None
+
     def pad(self, x=0, y=None, *, relative=False, percent=False):
         """
         Expand the data window symmetrically on each axis (after bounds are resolved).
@@ -124,6 +130,77 @@ class Plot(Window):
         else:
             self._axis_pad_x = float(x)
             self._axis_pad_y = float(y)
+
+    def breakx(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        """
+        Omit an interval on the x-axis and mark the gap.
+
+        The plot window stays continuous in data space; only the drawn scale
+        skips ``(lo, hi)``. Use ``mark="slash"`` for the classic spine cuts or
+        ``mark="wave"`` for a sine stroke on the spines.
+
+        Parameters
+        ----------
+        lo, hi : float
+            Data-space ends of the omitted interval.
+        mark : str, optional
+            ``"slash"`` (default) or ``"wave"``.
+        widths : sequence of float, optional
+            Relative widths of the visible segments around the breaks. Length
+            must equal one more than the number of x-breaks after this call.
+        gap : float, optional
+            Fraction of the axis length reserved for each break (default 0.05).
+
+        Examples
+        --------
+        >>> plot = kaxe.BoxedPlot([0, 2])
+        >>> plot.breakx(1.2, 1.8, mark="wave")
+        """
+        self._breaks_x.append(
+            AxisBreak(lo, hi, mark=mark, widths=widths, gap=gap)
+        )
+        return self
+
+    def breaky(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        """
+        Omit an interval on the y-axis and mark the gap.
+
+        See :meth:`breakx`.
+        """
+        self._breaks_y.append(
+            AxisBreak(lo, hi, mark=mark, widths=widths, gap=gap)
+        )
+        return self
+
+    def _build_break_scales(self):
+        wa = self.windowAxis
+        self._x_break_scale = BrokenScale(wa[0], wa[1], self._breaks_x)
+        self._y_break_scale = BrokenScale(wa[2], wa[3], self._breaks_y)
+        return self._x_break_scale, self._y_break_scale
+
+    def _has_axis_breaks(self):
+        return bool(self._breaks_x or self._breaks_y)
+
+    def _compress_xy(self, x, y):
+        xs = self._x_break_scale
+        ys = self._y_break_scale
+        if xs is None or ys is None:
+            return x, y
+        return xs.compress(x), ys.compress(y)
+
+    def _expand_xy(self, cx, cy):
+        xs = self._x_break_scale
+        ys = self._y_break_scale
+        if xs is None or ys is None:
+            return cx, cy
+        return xs.expand(cx), ys.expand(cy)
+
+    def axis_crosses_break(self, axis: str, a: float, b: float) -> bool:
+        """Return True when samples ``a`` and ``b`` straddle an omitted interval."""
+        scale = self._x_break_scale if axis == "x" else self._y_break_scale
+        if scale is None or not scale.has_breaks:
+            return False
+        return scale.crosses_break(a, b)
 
     def _reverse_relative_padding(self):
         lrx, lrya, lryb = self._last_rel_x, self._last_rel_ya, self._last_rel_yb
@@ -206,49 +283,123 @@ class Plot(Window):
     def __setAxisPos__(self):
         self.firstAxis.addStartAndEnd(self.windowAxis[0], self.windowAxis[1])
         self.secondAxis.addStartAndEnd(self.windowAxis[2], self.windowAxis[3])
-        self.offset[0] += self.windowAxis[0] * self.scale[0]
-        self.offset[1] += self.windowAxis[2] * self.scale[1]
-
-        if self.secondAxis.hasNull:
-            self.firstAxis.setPos(self.pixel(self.windowAxis[0],0), self.pixel(self.windowAxis[1],0))
-
-        elif self.secondAxis.endNumber < 0:
-            self.firstAxis.setPos(self.pixel(self.windowAxis[0],self.windowAxis[3]), self.pixel(self.windowAxis[1],self.windowAxis[3]))
-
+        if self._has_axis_breaks():
+            # BrokenScale maps data_min -> 0, so translate needs no data offset.
+            self.offset[0] = 0
+            self.offset[1] = 0
         else:
-            self.firstAxis.setPos(self.pixel(self.windowAxis[0],self.windowAxis[2]), self.pixel(self.windowAxis[1],self.windowAxis[2]))
+            self.offset[0] += self.windowAxis[0] * self.scale[0]
+            self.offset[1] += self.windowAxis[2] * self.scale[1]
 
+        y_spine = 0 if self.secondAxis.hasNull else (
+            self.windowAxis[3] if self.secondAxis.endNumber < 0 else self.windowAxis[2]
+        )
+        # A break through the origin would make pixel(..., 0) return None; fall
+        # back to the bottom edge of the window like BoxedPlot.
+        if self._y_break_scale and self._y_break_scale.in_gap(y_spine):
+            y_spine = self.windowAxis[2]
+
+        self.firstAxis.setPos(
+            self.pixel(self.windowAxis[0], y_spine),
+            self.pixel(self.windowAxis[1], y_spine),
+        )
         self.firstAxis.finalize(self)
 
-        if self.firstAxis.hasNull:
-            self.secondAxis.setPos(self.pixel(0,self.windowAxis[2]), self.pixel(0,self.windowAxis[3]))
+        x_spine = 0 if self.firstAxis.hasNull else (
+            self.windowAxis[1] if self.firstAxis.endNumber < 0 else self.windowAxis[0]
+        )
+        if self._x_break_scale and self._x_break_scale.in_gap(x_spine):
+            x_spine = self.windowAxis[0]
 
-        elif self.firstAxis.endNumber < 0:
-            self.secondAxis.setPos(self.pixel(self.windowAxis[1],self.windowAxis[2]), self.pixel(self.windowAxis[1],self.windowAxis[3]))
-
-        else:
-            self.secondAxis.setPos(self.pixel(self.windowAxis[0],self.windowAxis[2]), self.pixel(self.windowAxis[0],self.windowAxis[3]))
-
+        self.secondAxis.setPos(
+            self.pixel(x_spine, self.windowAxis[2]),
+            self.pixel(x_spine, self.windowAxis[3]),
+        )
         self.secondAxis.finalize(self)
 
     def __prepare__(self):
         # finish making plot
         # fit "plot" into window
 
-        xLength = self.windowAxis[1] - self.windowAxis[0]
-        yLength = self.windowAxis[3] - self.windowAxis[2]
-        self.scale = [self.width/xLength,self.height/yLength]
+        x_map, y_map = self._build_break_scales()
+        self.firstAxis._broken_scale = x_map if x_map.has_breaks else None
+        self.secondAxis._broken_scale = y_map if y_map.has_breaks else None
 
-        self.__setAxisPos__()
-
-        self.firstAxis.autoAddMarkers(self)
-        self.secondAxis.autoAddMarkers(self)
+        if x_map.has_breaks or y_map.has_breaks:
+            self.scale = [self.width / x_map.total_length, self.height / y_map.total_length]
+            self.__setAxisPos__()
+            if x_map.has_breaks:
+                self._addMarkersBroken_(self.firstAxis, x_map)
+            else:
+                self.firstAxis.autoAddMarkers(self)
+            if y_map.has_breaks:
+                self._addMarkersBroken_(self.secondAxis, y_map)
+            else:
+                self.secondAxis.autoAddMarkers(self)
+        else:
+            xLength = self.windowAxis[1] - self.windowAxis[0]
+            yLength = self.windowAxis[3] - self.windowAxis[2]
+            self.scale = [self.width/xLength,self.height/yLength]
+            self.__setAxisPos__()
+            self.firstAxis.autoAddMarkers(self)
+            self.secondAxis.autoAddMarkers(self)
 
         self.firstAxis.checkCrossOvers(self,self.secondAxis)
         self.secondAxis.checkCrossOvers(self, self.firstAxis)
 
         if self.firstTitle: self.firstAxis.addTitle(self.firstTitle, self)
         if self.secondTitle: self.secondAxis.addTitle(self.secondTitle, self)
+
+    def _addMarkersBroken_(self, axis, scale_map: BrokenScale):
+        """Add automatic markers on each visible segment; skip omitted intervals."""
+        axis.setAttrMap(self.attrmap)
+        markers = []
+        full_start, full_end = axis.startNumber, axis.endNumber
+        full_start_pos = tuple(axis.startPos)
+        full_end_pos = tuple(axis.endPos)
+
+        def spine_point(value):
+            compressed = scale_map.compress(value)
+            if compressed is None:
+                return full_start_pos
+            total = scale_map.total_length or 1.0
+            frac = compressed / total
+            return (
+                full_start_pos[0] + (full_end_pos[0] - full_start_pos[0]) * frac,
+                full_start_pos[1] + (full_end_pos[1] - full_start_pos[1]) * frac,
+            )
+
+        # Marker step logic is linear in data space per segment; disable the
+        # piecewise getter while computing each piece.
+        axis._broken_scale = None
+        for lo, hi, _c0, _c1 in scale_map.segments:
+            axis.addStartAndEnd(lo, hi)
+            p0 = spine_point(lo)
+            p1 = spine_point(hi)
+            axis.setPos(p0, p1)
+            axis.shapeLine.x0, axis.shapeLine.y0 = p0[0], p0[1]
+            axis.shapeLine.x1, axis.shapeLine.y1 = p1[0], p1[1]
+            part = axis.computeMarkersAutomatic(self)
+            for marker in part:
+                if scale_map.in_gap(marker["pos"]):
+                    continue
+                markers.append(marker)
+
+        axis.addStartAndEnd(full_start, full_end)
+        axis.setPos(full_start_pos, full_end_pos)
+        axis.shapeLine.x0, axis.shapeLine.y0 = full_start_pos[0], full_start_pos[1]
+        axis.shapeLine.x1, axis.shapeLine.y1 = full_end_pos[0], full_end_pos[1]
+        axis._broken_scale = scale_map if scale_map.has_breaks else None
+
+        unique = []
+        seen = []
+        for marker in markers:
+            pos = marker["pos"]
+            if any(abs(pos - s) <= 1e-9 * max(1.0, abs(s)) for s in seen):
+                continue
+            seen.append(pos)
+            unique.append(marker)
+        axis.addMarkersToAxis(unique, self)
 
     def __addInnerContent__(self):
         """Bake zoom insets first (with main content when includeMain), then main content."""
@@ -276,9 +427,57 @@ class Plot(Window):
                 obj.lineSegments = [[]]
 
     def __after__(self):
-        """Add zoom overlay shapes (image, selection box, connectors)."""
+        """Add break marks, then zoom overlay shapes."""
+        self.__addBreakOverlays__()
         for zoom, surface in getattr(self, '__zoom_surfaces__', []):
             self.__addZoomOverlay__(zoom, surface)
+
+    def __addBreakOverlays__(self):
+        """Mask omitted intervals and draw slash/wave marks on the spines."""
+        x_map = self._x_break_scale
+        y_map = self._y_break_scale
+        if (x_map is None or not x_map.has_breaks) and (y_map is None or not y_map.has_breaks):
+            return
+
+        bg = self.getAttr("backgroundColor")
+        axis_color = self.firstAxis.getAttr("axisColor")
+        axis_width = max(1, int(self.firstAxis.getAttr("width") or 2))
+        font = float(self.getAttr("fontSize") or 50)
+        mark_scale = max(font / 50.0, 0.75)
+        left, bottom, right, top = self.windowBox
+
+        def compressed_to_pixel_x(compressed):
+            return compressed * self.scale[0] - self.offset[0] + self.padding[0]
+
+        def compressed_to_pixel_y(compressed):
+            return compressed * self.scale[1] - self.offset[1] + self.padding[1]
+
+        if x_map is not None and x_map.has_breaks:
+            for gap_start, gap_end, gap_mid, mark in x_map.gaps:
+                x0 = compressed_to_pixel_x(gap_start)
+                x1 = compressed_to_pixel_x(gap_end)
+                draw_gap_mask(self, x0, bottom, x1, top, bg, z=3)
+                cx = compressed_to_pixel_x(gap_mid)
+                # Marks on the horizontal spines (bottom + top of the plot box).
+                draw_break_mark(
+                    self, mark, cx, bottom, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                )
+                draw_break_mark(
+                    self, mark, cx, top, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                )
+
+        if y_map is not None and y_map.has_breaks:
+            for gap_start, gap_end, gap_mid, mark in y_map.gaps:
+                y0 = compressed_to_pixel_y(gap_start)
+                y1 = compressed_to_pixel_y(gap_end)
+                draw_gap_mask(self, left, y0, right, y1, bg, z=3)
+                cy = compressed_to_pixel_y(gap_mid)
+                draw_break_mark(
+                    self, mark, left, cy, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                )
+                draw_break_mark(
+                    self, mark, right, cy, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                )
 
     def __bakeZoomInset__(self, zoom):
         """Bake zoom plot and return rendered surface. Finalizes main objects with zoom view when includeMain."""
@@ -527,8 +726,11 @@ class Plot(Window):
         return: pixel values according to axis
         """
 
-        # x -= self.firstAxis.offset
-        # y -= self.secondAxis.offset
+        if self._has_axis_breaks():
+            cx, cy = self._compress_xy(x, y)
+            if cx is None or cy is None:
+                return None, None
+            return self.translate(cx, cy)
 
         return self.translate(x,y)
 
@@ -538,4 +740,7 @@ class Plot(Window):
         para: pixel values according to axis
         return abstract value
         """
-        return self.inversetranslate(x,y)
+        cx, cy = self.inversetranslate(x, y)
+        if self._has_axis_breaks():
+            return self._expand_xy(cx, cy)
+        return cx, cy

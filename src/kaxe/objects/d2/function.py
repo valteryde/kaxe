@@ -315,7 +315,11 @@ class Function2D:
 
         if parent == identities.XYPLOT:
         
-            firstaxisy = parent.pixel(0,0)[1]
+            origin = parent.pixel(0, 0)
+            if origin[1] is None and hasattr(parent, "windowAxis"):
+                # Origin may sit inside a y-break; fall back to the window floor.
+                origin = parent.pixel(parent.windowAxis[0], parent.windowAxis[2])
+            firstaxisy = origin[1]
             for n in range(0, parent.windowBox[2]):
                 x, _ = parent.inversepixel(n,0)
                 self.__setPoint__(x, parent, firstaxisy, fills)

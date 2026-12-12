@@ -95,14 +95,25 @@ class Points2D:
         """Pixel polylines, including samples outside the axes. None breaks a run."""
         runs = []
         run = []
+        prev = None
+        crosses_x = getattr(parent, "axis_crosses_break", None)
         for x_val, y_val in zip(self.x, self.y):
+            if prev is not None and callable(crosses_x):
+                if parent.axis_crosses_break("x", prev[0], x_val) or parent.axis_crosses_break(
+                    "y", prev[1], y_val
+                ):
+                    if len(run) >= 2:
+                        runs.append(run)
+                    run = []
             px, py = parent.pixel(x_val, y_val)
             if px is None or py is None or not (math.isfinite(px) and math.isfinite(py)):
                 if len(run) >= 2:
                     runs.append(run)
                 run = []
+                prev = (x_val, y_val)
                 continue
             run.append((px, py))
+            prev = (x_val, y_val)
         if len(run) >= 2:
             runs.append(run)
         return runs

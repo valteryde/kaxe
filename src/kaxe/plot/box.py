@@ -27,8 +27,12 @@ class BoxedPlot(Plot):
     def __setAxisPos__(self):
         self.firstAxis.addStartAndEnd(self.windowAxis[0], self.windowAxis[1])
         self.secondAxis.addStartAndEnd(self.windowAxis[2], self.windowAxis[3])
-        self.offset[0] += self.windowAxis[0] * self.scale[0]
-        self.offset[1] += self.windowAxis[2] * self.scale[1]
+        if self._has_axis_breaks():
+            self.offset[0] = 0
+            self.offset[1] = 0
+        else:
+            self.offset[0] += self.windowAxis[0] * self.scale[0]
+            self.offset[1] += self.windowAxis[2] * self.scale[1]
 
         self.firstAxis.setPos(self.pixel(self.windowAxis[0],self.windowAxis[2]), self.pixel(self.windowAxis[1],self.windowAxis[2]))
         self.firstAxis.finalize(self)

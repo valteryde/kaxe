@@ -263,6 +263,26 @@ Sankey diagram
    chart.style(showValues=True)
    chart.save("sankey.png")
 
+Broken axes
+-----------
+
+Skip an uninteresting stretch of an axis with :meth:`kaxe.Plot.breakx` or
+:meth:`kaxe.Plot.breaky`. Marks are ``"slash"`` (default) or ``"wave"``.
+
+.. code-block:: python
+
+   import kaxe
+
+   plt = kaxe.BoxedPlot([0, 2, 0, 60])
+   plt.breakx(1.2, 1.8, mark="wave")
+   plt.add(kaxe.Points2D([0, 1, 1.2, 1.9, 2.0], [10, 40, 50, 52, 52], connect=True))
+   plt.title("Time [s]", "Pressure [bar]")
+   plt.save("broken-axis.png")
+
+Optional ``widths`` sets the relative length of each kept segment, and
+``gap`` is the fraction of the axis reserved for the break. On a
+:class:`kaxe.Grid`, ``grid.breakx(...)`` forwards the same cut to every cell.
+
 LaTeX-ready export
 ------------------
 
