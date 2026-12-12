@@ -498,6 +498,50 @@ class Plot(Window):
                 label.push(sign * 0.46 * label.width, 0)
             else:
                 label.push(0, sign * 0.46 * label.height)
+        self._clear_labels_from_break_marks(axis, scale_map)
+
+    def _clear_labels_from_break_marks(self, axis, scale_map: BrokenScale):
+        """Move numbers off a break symbol. The symbol is not sized to the gap."""
+        horizontal = axis.numberOnAxisGoalReference == "xNumbers"
+        font = float(self.getAttr("fontSize") or 50)
+        tick = float(self.getAttr("marker.tickLength") or 15)
+        pad = max(6.0, font * 0.12)
+        boxes = []
+        for (lo, hi), (_gap_start, _gap_end, _gap_mid, mark) in zip(scale_map.breaks, scale_map.gaps):
+            width, height = mark_extents(
+                tick, font, along_is_height=not horizontal, mark=mark,
+            )
+            cx, cy = axis.get((float(lo) + float(hi)) / 2.0)
+            boxes.append((float(cx), float(cy), float(width), float(height)))
+
+        for marker in axis.markers:
+            label = getattr(marker, "textLabel", None)
+            if label is None or label.width <= 0 or label.height <= 0:
+                continue
+            for _ in range(6):
+                lx, ly, lw, lh = label.getBoundingBox()
+                hit = None
+                for cx, cy, width, height in boxes:
+                    mx = cx - width / 2.0 - pad
+                    my = cy - height / 2.0 - pad
+                    mw = width + 2.0 * pad
+                    mh = height + 2.0 * pad
+                    if lx + lw <= mx or lx >= mx + mw or ly + lh <= my or ly >= my + mh:
+                        continue
+                    hit = (cx, mx, my, mw, mh)
+                    break
+                if hit is None:
+                    break
+                cx, mx, my, mw, mh = hit
+                if horizontal:
+                    if lx + lw / 2.0 <= cx:
+                        label.push(-int((lx + lw) - mx) - 1, 0)
+                    else:
+                        label.push(int((mx + mw) - lx) + 1, 0)
+                elif ly + lh / 2.0 <= cy:
+                    label.push(0, -int((ly + lh) - my) - 1)
+                else:
+                    label.push(0, int((my + mh) - ly) + 1)
 
     def __addInnerContent__(self):
         """Bake zoom insets first (with main content when includeMain), then main content."""
@@ -541,6 +585,7 @@ class Plot(Window):
         axis_color = self.firstAxis.getAttr("axisColor")
         axis_width = max(1, int(self.firstAxis.getAttr("width") or 2))
         tick_length = float(self.getAttr("marker.tickLength") or 15)
+        font_size = float(self.getAttr("fontSize") or 50)
         left, bottom, right, top = self.windowBox
         # Cover the spine stroke, which is centered on the frame and sticks out of it.
         bleed = axis_width + 2
@@ -589,12 +634,15 @@ class Plot(Window):
                 cursor = left
                 for lo, hi, cx, mark in pieces:
                     hseg(cursor, lo, spine_y)
-                    along, across = mark_extents(hi - lo, tick_length, along_is_height=False)
+                    along, across = mark_extents(
+                        tick_length, font_size, along_is_height=False, mark=mark,
+                    )
                     draw_break_mark(
                         self, mark, cx, spine_y,
                         color=axis_color, width=axis_width,
                         along=along, across=across, z=5,
                     )
+                    self.include(cx, spine_y, along, across)
                     cursor = hi
                 hseg(cursor, right, spine_y)
 
@@ -612,12 +660,15 @@ class Plot(Window):
                 cursor = bottom
                 for lo, hi, cy, mark in pieces:
                     vseg(spine_x, cursor, lo)
-                    along, across = mark_extents(hi - lo, tick_length, along_is_height=True)
+                    screen_w, screen_h = mark_extents(
+                        tick_length, font_size, along_is_height=True, mark=mark,
+                    )
                     draw_break_mark(
                         self, mark, spine_x, cy,
                         color=axis_color, width=axis_width,
-                        along=along, across=across, z=5, vertical=True,
+                        along=screen_h, across=screen_w, z=5, vertical=True,
                     )
+                    self.include(spine_x, cy, screen_w, screen_h)
                     cursor = hi
                 vseg(spine_x, cursor, top)
 

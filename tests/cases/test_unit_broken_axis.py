@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import kaxe
-from kaxe.plot.breaks import BrokenScale, AxisBreak, normalize_mark, merge_intervals
+from kaxe.plot.breaks import BrokenScale, AxisBreak, mark_extents, normalize_mark, merge_intervals
 from runner import unit
 
 
@@ -161,3 +161,17 @@ def test_widths_ignored_when_segment_count_changes():
     # Falls back to proportional spans instead of raising.
     spans = [c1 - c0 for _a, _b, c0, c1 in scale.segments]
     assert spans[0] > 0 and spans[1] > 0 and spans[2] > 0
+
+
+@unit()
+def test_break_mark_size_follows_the_font():
+    # A short gap must not be an input. The same type produces the same symbol.
+    large = mark_extents(15, 114, along_is_height=False, mark="wave")
+    again = mark_extents(15, 114, along_is_height=False, mark="wave")
+    small = mark_extents(15, 20, along_is_height=False, mark="wave")
+    assert large == again
+    along, across = large
+    assert along > 100 and across > 50
+    assert along > small[0] * 2 and across > small[1] * 2
+    # Taller than the default tick, because the type is the larger of the two.
+    assert across > 15 * 1.15

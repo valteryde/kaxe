@@ -303,22 +303,30 @@ class BrokenScale:
         ]
 
 
-def mark_extents(gap_px: float, tick_length: float, *, along_is_height: bool) -> Tuple[float, float]:
+def mark_extents(
+    tick_length: float,
+    font_size: float = 0.0,
+    *,
+    along_is_height: bool,
+    mark: str = "slash",
+) -> Tuple[float, float]:
     """Screen size of the break symbol: ``(width, height)``.
 
-    The symbol straddles the spine. Its half-height stays inside the tick so
-    the numbers remain clear, and its size along the gap stays inside the white.
+    The symbol straddles the spine. Its size follows the axis type and the
+    ticks. A short gap does not shrink it.
     """
+    font = max(float(font_size or 0.0), 12.0)
     tick = max(float(tick_length), 12.0)
-    gap = max(float(gap_px), 1.0)
-    if along_is_height:
-        height = min(tick * 1.15, gap * 0.58)
-        width = height * 0.72
+    if normalize_mark(mark) == "wave":
+        # One sine, about a line of type long and half of that tall.
+        across = max(tick * 1.15, font * 0.55)
+        along = max(tick * 2.4, font * 1.15, across * 2.0)
     else:
-        width = min(tick * 0.92, gap * 0.42)
-        height = min(tick * 1.15, width / 0.72)
-        width = height * 0.72
-    return width, height
+        across = max(tick * 1.35, font * 0.48)
+        along = max(across * 0.72, tick * 1.6)
+    if along_is_height:
+        return across, along
+    return along, across
 
 
 def slash_segments(cx: float, cy: float, width: float, height: float) -> List[Tuple[float, float, float, float]]:
@@ -341,7 +349,7 @@ def wave_path_points(
     *,
     vertical: bool = False,
 ) -> List[Tuple[float, float]]:
-    """One sine period along the gap, zero at both ends, centered on the spine."""
+    """One sine period along the axis, zero at both ends, centered on the spine."""
     amp = across / 2.0
     pts = []
     for i in range(steps + 1):
