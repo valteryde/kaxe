@@ -88,12 +88,25 @@ class ParametricEquation:
 
         pixel0 = parent.pixel(*p0)
         pixel1 = parent.pixel(*p1)
+        half = (t0 + t1) / 2
+
+        # Broken axes return (None, None) inside omitted intervals.
+        if (
+            pixel0[0] is None or pixel0[1] is None
+            or pixel1[0] is None or pixel1[1] is None
+        ):
+            if abs(t1 - t0) < 1e-12:
+                return [None]
+            return (
+                self.__half__(t0, half, parent, fidelity)
+                + [None]
+                + self.__half__(half, t1, parent, fidelity)
+            )
 
         diff = vlen(vdiff(pixel0, pixel1)) * fidelity
 
         if diff > 10:
             badPoints = not parent.inside(*pixel0) or not parent.inside(*pixel1)
-            half = (t0 + t1) / 2
             
             if badPoints:
                 return self.__half__(t0, half, parent, fidelity) + [None] + self.__half__(half, t1, parent, fidelity)

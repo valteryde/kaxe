@@ -291,31 +291,48 @@ class Plot(Window):
             self.offset[0] += self.windowAxis[0] * self.scale[0]
             self.offset[1] += self.windowAxis[2] * self.scale[1]
 
-        y_spine = 0 if self.secondAxis.hasNull else (
-            self.windowAxis[3] if self.secondAxis.endNumber < 0 else self.windowAxis[2]
+        y_spine = self._first_mappable_spine_value(
+            preferred=(
+                [0] if self.secondAxis.hasNull else
+                [self.windowAxis[3] if self.secondAxis.endNumber < 0 else self.windowAxis[2]]
+            ),
+            fallbacks=[self.windowAxis[2], self.windowAxis[3]],
+            axis="y",
         )
-        # A break through the origin would make pixel(..., 0) return None; fall
-        # back to the bottom edge of the window like BoxedPlot.
-        if self._y_break_scale and self._y_break_scale.in_gap(y_spine):
-            y_spine = self.windowAxis[2]
-
         self.firstAxis.setPos(
             self.pixel(self.windowAxis[0], y_spine),
             self.pixel(self.windowAxis[1], y_spine),
         )
         self.firstAxis.finalize(self)
 
-        x_spine = 0 if self.firstAxis.hasNull else (
-            self.windowAxis[1] if self.firstAxis.endNumber < 0 else self.windowAxis[0]
+        x_spine = self._first_mappable_spine_value(
+            preferred=(
+                [0] if self.firstAxis.hasNull else
+                [self.windowAxis[1] if self.firstAxis.endNumber < 0 else self.windowAxis[0]]
+            ),
+            fallbacks=[self.windowAxis[0], self.windowAxis[1]],
+            axis="x",
         )
-        if self._x_break_scale and self._x_break_scale.in_gap(x_spine):
-            x_spine = self.windowAxis[0]
-
         self.secondAxis.setPos(
             self.pixel(x_spine, self.windowAxis[2]),
             self.pixel(x_spine, self.windowAxis[3]),
         )
         self.secondAxis.finalize(self)
+
+    def _first_mappable_spine_value(self, preferred, fallbacks, axis: str):
+        """Pick a data value for the spine that ``pixel`` can map."""
+        seen = []
+        for value in list(preferred) + list(fallbacks):
+            if value in seen:
+                continue
+            seen.append(value)
+            if axis == "y":
+                px, py = self.pixel(self.windowAxis[0], value)
+            else:
+                px, py = self.pixel(value, self.windowAxis[2])
+            if px is not None and py is not None:
+                return value
+        return fallbacks[0]
 
     def __prepare__(self):
         # finish making plot
@@ -452,19 +469,25 @@ class Plot(Window):
         def compressed_to_pixel_y(compressed):
             return compressed * self.scale[1] - self.offset[1] + self.padding[1]
 
+        # Prefer the real axis spines; also mark the opposite plot-box edge so
+        # BoxedPlot keeps the paired cuts from the design mockups.
+        x_axis_y = float(self.firstAxis.startPos[1])
+        y_axis_x = float(self.secondAxis.startPos[0])
+
         if x_map is not None and x_map.has_breaks:
             for gap_start, gap_end, gap_mid, mark in x_map.gaps:
                 x0 = compressed_to_pixel_x(gap_start)
                 x1 = compressed_to_pixel_x(gap_end)
                 draw_gap_mask(self, x0, bottom, x1, top, bg, z=3)
                 cx = compressed_to_pixel_x(gap_mid)
-                # Marks on the horizontal spines (bottom + top of the plot box).
                 draw_break_mark(
-                    self, mark, cx, bottom, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                    self, mark, cx, x_axis_y, color=axis_color, width=axis_width, scale=mark_scale, z=4
                 )
-                draw_break_mark(
-                    self, mark, cx, top, color=axis_color, width=axis_width, scale=mark_scale, z=4
-                )
+                opposite = top if abs(x_axis_y - bottom) <= abs(x_axis_y - top) else bottom
+                if abs(opposite - x_axis_y) > 1:
+                    draw_break_mark(
+                        self, mark, cx, opposite, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                    )
 
         if y_map is not None and y_map.has_breaks:
             for gap_start, gap_end, gap_mid, mark in y_map.gaps:
@@ -473,11 +496,15 @@ class Plot(Window):
                 draw_gap_mask(self, left, y0, right, y1, bg, z=3)
                 cy = compressed_to_pixel_y(gap_mid)
                 draw_break_mark(
-                    self, mark, left, cy, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                    self, mark, y_axis_x, cy, color=axis_color, width=axis_width,
+                    scale=mark_scale, z=4, vertical=True,
                 )
-                draw_break_mark(
-                    self, mark, right, cy, color=axis_color, width=axis_width, scale=mark_scale, z=4
-                )
+                opposite = right if abs(y_axis_x - left) <= abs(y_axis_x - right) else left
+                if abs(opposite - y_axis_x) > 1:
+                    draw_break_mark(
+                        self, mark, opposite, cy, color=axis_color, width=axis_width,
+                        scale=mark_scale, z=4, vertical=True,
+                    )
 
     def __bakeZoomInset__(self, zoom):
         """Bake zoom plot and return rendered surface. Finalizes main objects with zoom view when includeMain."""

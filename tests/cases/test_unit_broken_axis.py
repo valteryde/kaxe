@@ -131,3 +131,29 @@ def test_break_rejects_full_window():
         assert False, "expected ValueError"
     except ValueError:
         pass
+
+
+@unit()
+def test_edge_break_maps_window_corner():
+    scale = BrokenScale(0, 10, [AxisBreak(0, 2, mark="slash")])
+    assert scale.compress(0) is not None
+    assert scale.compress(1) is None
+    assert scale.gaps[0][2] < scale.segments[0][2] or scale.gaps[0][0] < scale.segments[0][2]
+    # Gap is placed before the remaining segment.
+    assert scale.gaps[0][0] < scale.segments[0][2]
+
+
+@unit()
+def test_widths_ignored_when_segment_count_changes():
+    scale = BrokenScale(
+        0,
+        10,
+        [
+            AxisBreak(2, 3, mark="slash", widths=(1, 1)),
+            AxisBreak(6, 7, mark="wave"),
+        ],
+    )
+    assert len(scale.segments) == 3
+    # Falls back to proportional spans instead of raising.
+    spans = [c1 - c0 for _a, _b, c0, c1 in scale.segments]
+    assert spans[0] > 0 and spans[1] > 0 and spans[2] > 0

@@ -151,15 +151,18 @@ class BrokenScale:
             if w is not None:
                 widths = w
                 break
+        # Stale widths from an earlier breakx call are ignored once more
+        # breaks change the visible-segment count.
         if widths is not None and len(widths) != len(visible):
-            raise ValueError(
-                f"break widths expected {len(visible)} values, got {len(widths)}"
-            )
+            widths = None
         if widths is None:
             weights = [max(hi - lo, 1e-12) for lo, hi in visible]
         else:
             weights = [float(w) for w in widths]
         weight_sum = sum(weights) or 1.0
+        weight_by_segment = {
+            (lo, hi): w for (lo, hi), w in zip(visible, weights)
+        }
 
         # Keep compressed length in data units so unbroken partner axes stay
         # comparable: content equals the kept data span.
@@ -170,15 +173,23 @@ class BrokenScale:
         segments: List[Tuple[float, float, float, float]] = []
         gaps: List[Tuple[float, float, float, str]] = []
         c = 0.0
-        for i, ((lo, hi), w) in enumerate(zip(visible, weights)):
-            span = content * (w / weight_sum)
+        cursor = d0
+        for (a, b), mark in zip(merged, merged_marks):
+            if a > cursor:
+                lo, hi = cursor, a
+                span = content * (weight_by_segment[(lo, hi)] / weight_sum)
+                segments.append((lo, hi, c, c + span))
+                c += span
+            gap_start = c
+            gap_end = c + gap_each
+            gaps.append((gap_start, gap_end, (gap_start + gap_end) / 2.0, mark))
+            c = gap_end
+            cursor = max(cursor, b)
+        if cursor < d1:
+            lo, hi = cursor, d1
+            span = content * (weight_by_segment[(lo, hi)] / weight_sum)
             segments.append((lo, hi, c, c + span))
             c += span
-            if i < n_gaps:
-                gap_start = c
-                gap_end = c + gap_each
-                gaps.append((gap_start, gap_end, (gap_start + gap_end) / 2.0, merged_marks[i]))
-                c = gap_end
 
         self.data_min = d0
         self.data_max = d1
@@ -218,18 +229,22 @@ class BrokenScale:
         if self.in_gap(value):
             return None
         for lo, hi, c0, c1 in self.segments:
-            if lo <= value <= hi or (value == lo or value == hi):
+            if lo <= value <= hi:
                 if hi == lo:
                     return c0
                 t = (value - lo) / (hi - lo)
-                # Allow a tiny extrapolation for pad / float noise at ends.
                 return c0 + t * (c1 - c0)
-        # Outside the window: clamp to nearest segment end.
-        if value < self.data_min:
-            return self.segments[0][2]
-        if value > self.data_max:
-            return self.segments[-1][3]
-        return None
+        # Window corners eaten by an edge break, or slight pad overshoot:
+        # snap to the nearest visible segment edge instead of returning None.
+        nearest = None
+        best = float("inf")
+        for lo, hi, c0, c1 in self.segments:
+            for edge, comp in ((lo, c0), (hi, c1)):
+                dist = abs(value - edge)
+                if dist < best:
+                    best = dist
+                    nearest = comp
+        return nearest
 
     def expand(self, compressed: float) -> Optional[float]:
         if not math.isfinite(compressed):
@@ -272,16 +287,25 @@ def slash_segments(cx: float, cy: float, scale: float = 1.0) -> List[Tuple[float
     ]
 
 
-def wave_path_points(cx: float, cy: float, scale: float = 1.0, steps: int = 28) -> List[Tuple[float, float]]:
+def wave_path_points(
+    cx: float,
+    cy: float,
+    scale: float = 1.0,
+    steps: int = 28,
+    *,
+    vertical: bool = False,
+) -> List[Tuple[float, float]]:
     width = 13.0 * scale
     amp = 3.2 * scale
-    x0 = cx - width / 2.0
     pts = []
     for i in range(steps + 1):
         t = i / steps
-        x = x0 + width * t
-        y = cy + math.sin(t * math.pi * 4.0) * amp
-        pts.append((x, y))
+        along = (t - 0.5) * width
+        across = math.sin(t * math.pi * 4.0) * amp
+        if vertical:
+            pts.append((cx + across, cy + along))
+        else:
+            pts.append((cx + along, cy + across))
     return pts
 
 
@@ -295,10 +319,11 @@ def draw_break_mark(
     width: float,
     scale: float = 1.0,
     z: int = 4,
+    vertical: bool = False,
 ) -> None:
     mark = normalize_mark(mark)
     if mark == "wave":
-        pts = wave_path_points(cx, cy, scale=scale)
+        pts = wave_path_points(cx, cy, scale=scale, vertical=vertical)
         for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
             parent.addDrawingFunction(
                 shapes.Line(x0, y0, x1, y1, color=color, width=width),
