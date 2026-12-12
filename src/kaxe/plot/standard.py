@@ -160,6 +160,9 @@ class Plot(Window):
             Omitted ``widths`` still follow the data, but a short piece is
             given enough width for its labels.
 
+        Logarithmic plots and double-axis plots do not use this scale and
+        raise ``NotImplementedError``.
+
         Examples
         --------
         >>> plot = kaxe.BoxedPlot([0, 2])
@@ -549,12 +552,16 @@ class Plot(Window):
             return compressed * self.scale[1] - self.offset[1] + self.padding[1]
 
         def hseg(x_a, x_b, y):
+            if abs(x_b - x_a) < 0.5:
+                return
             self.addDrawingFunction(
                 shapes.Line(x_a, y, x_b, y, color=axis_color, width=axis_width),
                 4,
             )
 
         def vseg(x, y_a, y_b):
+            if abs(y_b - y_a) < 0.5:
+                return
             self.addDrawingFunction(
                 shapes.Line(x, y_a, x, y_b, color=axis_color, width=axis_width),
                 4,
@@ -567,37 +574,52 @@ class Plot(Window):
         y_far = right if abs(y_axis_x - left) <= abs(y_axis_x - right) else left
 
         if x_map is not None and x_map.has_breaks:
+            # Spine pieces stop at each gap. A segment that ran out to the frame
+            # would paint over every other cut.
+            pieces = []
             for gap_start, gap_end, gap_mid, mark in x_map.gaps:
                 x0 = compressed_to_pixel_x(gap_start)
                 x1 = compressed_to_pixel_x(gap_end)
-                draw_gap_mask(self, x0, bottom - bleed, x1, top + bleed, bg, z=3, pad=bleed)
-                cx = compressed_to_pixel_x(gap_mid)
-                along, across = mark_extents(abs(x1 - x0), tick_length, along_is_height=False)
-                for spine_y in (x_axis_y, x_far):
-                    hseg(left, x0, spine_y)
-                    hseg(x1, right, spine_y)
+                lo, hi = sorted((x0, x1))
+                pieces.append((lo, hi, compressed_to_pixel_x(gap_mid), mark))
+            pieces.sort(key=lambda item: item[0])
+            for lo, hi, _cx, _mark in pieces:
+                draw_gap_mask(self, lo, bottom - bleed, hi, top + bleed, bg, z=3, pad=bleed)
+            for spine_y in (x_axis_y, x_far):
+                cursor = left
+                for lo, hi, cx, mark in pieces:
+                    hseg(cursor, lo, spine_y)
+                    along, across = mark_extents(hi - lo, tick_length, along_is_height=False)
                     draw_break_mark(
                         self, mark, cx, spine_y,
                         color=axis_color, width=axis_width,
                         along=along, across=across, z=5,
                     )
+                    cursor = hi
+                hseg(cursor, right, spine_y)
 
         if y_map is not None and y_map.has_breaks:
+            pieces = []
             for gap_start, gap_end, gap_mid, mark in y_map.gaps:
                 y0 = compressed_to_pixel_y(gap_start)
                 y1 = compressed_to_pixel_y(gap_end)
-                lo_y, hi_y = sorted((y0, y1))
-                draw_gap_mask(self, left - bleed, lo_y, right + bleed, hi_y, bg, z=3, pad=bleed)
-                cy = compressed_to_pixel_y(gap_mid)
-                along, across = mark_extents(abs(y1 - y0), tick_length, along_is_height=True)
-                for spine_x in (y_axis_x, y_far):
-                    vseg(spine_x, bottom, lo_y)
-                    vseg(spine_x, hi_y, top)
+                lo, hi = sorted((y0, y1))
+                pieces.append((lo, hi, compressed_to_pixel_y(gap_mid), mark))
+            pieces.sort(key=lambda item: item[0])
+            for lo, hi, _cy, _mark in pieces:
+                draw_gap_mask(self, left - bleed, lo, right + bleed, hi, bg, z=3, pad=bleed)
+            for spine_x in (y_axis_x, y_far):
+                cursor = bottom
+                for lo, hi, cy, mark in pieces:
+                    vseg(spine_x, cursor, lo)
+                    along, across = mark_extents(hi - lo, tick_length, along_is_height=True)
                     draw_break_mark(
                         self, mark, spine_x, cy,
                         color=axis_color, width=axis_width,
                         along=along, across=across, z=5, vertical=True,
                     )
+                    cursor = hi
+                vseg(spine_x, cursor, top)
 
     def __bakeZoomInset__(self, zoom):
         """Bake zoom plot and return rendered surface. Finalizes main objects with zoom view when includeMain."""
@@ -652,29 +674,42 @@ class Plot(Window):
         pos = zoom.position
 
         # Inset position (bottom-left corner in plot coords; ImageShape uses y as bottom)
-        if isinstance(pos, (tuple, list)) and len(pos) >= 2:
-            # Data coordinates: (x, y) for bottom-left corner of inset
-            inset_x, inset_y = self.pixel(pos[0], pos[1])
-        elif pos == 'top-left':
-            inset_x = self.padding[0] + margin
-            inset_y = self.padding[1] + self.height - surf_h - margin
-        elif pos == 'top-right':
-            inset_x = self.padding[0] + self.width - surf_w - margin
-            inset_y = self.padding[1] + self.height - surf_h - margin
-        elif pos == 'bottom-left':
-            inset_x = self.padding[0] + margin
-            inset_y = self.padding[1] + margin
-        else:
-            inset_x = self.padding[0] + self.width - surf_w - margin
-            inset_y = self.padding[1] + margin
+        use_preset = not (isinstance(pos, (tuple, list)) and len(pos) >= 2)
+        if not use_preset:
+            placed = self.pixel(pos[0], pos[1])
+            if placed[0] is None or placed[1] is None:
+                # The requested corner sits in an omitted interval.
+                use_preset = True
+                pos = "top-left"
+            else:
+                inset_x, inset_y = placed
+        if use_preset:
+            if pos == 'top-left':
+                inset_x = self.padding[0] + margin
+                inset_y = self.padding[1] + self.height - surf_h - margin
+            elif pos == 'top-right':
+                inset_x = self.padding[0] + self.width - surf_w - margin
+                inset_y = self.padding[1] + self.height - surf_h - margin
+            elif pos == 'bottom-left':
+                inset_x = self.padding[0] + margin
+                inset_y = self.padding[1] + margin
+            else:
+                inset_x = self.padding[0] + self.width - surf_w - margin
+                inset_y = self.padding[1] + margin
 
-        # Selection box corners (data -> pixel)
-        px0, py0 = self.pixel(x0, y0)
-        px1, py1 = self.pixel(x1, y1)
-        sel_left = min(px0, px1)
-        sel_right = max(px0, px1)
-        sel_bottom = min(py0, py1)
-        sel_top = max(py0, py1)
+        # A selection rectangle only exists when every corner maps and the
+        # zoom window does not cross an omitted interval.
+        mapped = [self.pixel(xv, yv) for xv, yv in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
+        crosses = self.axis_crosses_break("x", x0, x1) or self.axis_crosses_break("y", y0, y1)
+        selection_ok = (
+            not crosses
+            and all(px is not None and py is not None for px, py in mapped)
+        )
+        if selection_ok:
+            sel_left = min(px for px, _py in mapped)
+            sel_right = max(px for px, _py in mapped)
+            sel_bottom = min(py for _px, py in mapped)
+            sel_top = max(py for _px, py in mapped)
 
         # Zoom overlay: draw on top of everything (z=1000)
         Z_ZOOM = 1000
@@ -688,18 +723,19 @@ class Plot(Window):
         self.addDrawingFunction(shapes.Line(inset_x + surf_w, inset_y + surf_h, inset_x, inset_y + surf_h, color=border, width=2), z=Z_ZOOM + 1)
         self.addDrawingFunction(shapes.Line(inset_x, inset_y + surf_h, inset_x, inset_y, color=border, width=2), z=Z_ZOOM + 1)
 
-        # Selection box outline
-        w = zoom.selectionBoxWidth
-        c = zoom.selectionBoxColor
-        self.addDrawingFunction(shapes.Line(sel_left, sel_bottom, sel_right, sel_bottom, color=c, width=w), z=Z_ZOOM + 1)
-        self.addDrawingFunction(shapes.Line(sel_right, sel_bottom, sel_right, sel_top, color=c, width=w), z=Z_ZOOM + 1)
-        self.addDrawingFunction(shapes.Line(sel_right, sel_top, sel_left, sel_top, color=c, width=w), z=Z_ZOOM + 1)
-        self.addDrawingFunction(shapes.Line(sel_left, sel_top, sel_left, sel_bottom, color=c, width=w), z=Z_ZOOM + 1)
+        # Selection box and connectors need a single on-screen rectangle.
+        if selection_ok:
+            w = zoom.selectionBoxWidth
+            c = zoom.selectionBoxColor
+            self.addDrawingFunction(shapes.Line(sel_left, sel_bottom, sel_right, sel_bottom, color=c, width=w), z=Z_ZOOM + 1)
+            self.addDrawingFunction(shapes.Line(sel_right, sel_bottom, sel_right, sel_top, color=c, width=w), z=Z_ZOOM + 1)
+            self.addDrawingFunction(shapes.Line(sel_right, sel_top, sel_left, sel_top, color=c, width=w), z=Z_ZOOM + 1)
+            self.addDrawingFunction(shapes.Line(sel_left, sel_top, sel_left, sel_bottom, color=c, width=w), z=Z_ZOOM + 1)
 
         # Connector lines: 2 lines - connect the edge of selection that faces the inset
         # to the corresponding edge of the inset. Use connectorCorners to override: "left-right",
         # "right-left", "left-left", "right-right", or "auto" for automatic.
-        if zoom.connectorLines:
+        if selection_ok and zoom.connectorLines:
             lc = zoom.connectorColor
             lw = zoom.connectorWidth
             sel_bl = (sel_left, sel_bottom)

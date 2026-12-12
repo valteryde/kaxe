@@ -281,7 +281,9 @@ Skip an uninteresting stretch of an axis with :meth:`kaxe.Plot.breakx` or
 
 Optional ``widths`` sets the relative length of each kept segment, and
 ``gap`` is the fraction of the axis reserved for the break. On a
-:class:`kaxe.Grid`, ``grid.breakx(...)`` forwards the same cut to every cell.
+:class:`kaxe.Grid`, ``grid.breakx(...)`` forwards the same cut to every cell,
+including cells added afterwards. Logarithmic and double-axis plots raise
+``NotImplementedError``.
 
 LaTeX-ready export
 ------------------
