@@ -64,6 +64,8 @@ class Grid(AttrObject):
 
         self.grid = []
         self.gridGap = [20, 20]
+        # Breaks requested before cells exist, replayed onto cells added later.
+        self._pending_axis_breaks = []
 
         # styles
         self.attrmap = AttrMap()
@@ -418,6 +420,33 @@ class Grid(AttrObject):
         return pdf_bytes
 
     
+    def breakx(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        """Forward :meth:`kaxe.Plot.breakx` to every cell, including cells added later."""
+        spec = ("breakx", lo, hi, mark, widths, gap)
+        self._pending_axis_breaks.append(spec)
+        self._forward_break(spec)
+        return self
+
+    def breaky(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        """Forward :meth:`kaxe.Plot.breaky` to every cell, including cells added later."""
+        spec = ("breaky", lo, hi, mark, widths, gap)
+        self._pending_axis_breaks.append(spec)
+        self._forward_break(spec)
+        return self
+
+    def _forward_break(self, spec, plots=None):
+        name, lo, hi, mark, widths, gap = spec
+        if plots is None:
+            plots = [plot for row in self.grid for plot in row]
+        for plot in plots:
+            fn = getattr(plot, name, None)
+            if callable(fn):
+                fn(lo, hi, mark=mark, widths=widths, gap=gap)
+
+    def _forward_pending_breaks(self, plots):
+        for spec in self._pending_axis_breaks:
+            self._forward_break(spec, plots)
+
     def addRow(self, *row:list):
         """
         Adds a row of plots to the grid.
@@ -430,6 +459,7 @@ class Grid(AttrObject):
         """
 
         self.grid.append(row)
+        self._forward_pending_breaks(row)
 
 
     def addColumn(self, *column:list):
@@ -448,6 +478,7 @@ class Grid(AttrObject):
                 self.grid.append([])
 
             self.grid[i].append(plot)
+        self._forward_pending_breaks(column)
 
     
     def save(self, fname: Union[str, BytesIO], format: Optional[str] = None, *, project: Optional[str] = None):

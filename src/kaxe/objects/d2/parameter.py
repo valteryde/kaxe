@@ -88,12 +88,31 @@ class ParametricEquation:
 
         pixel0 = parent.pixel(*p0)
         pixel1 = parent.pixel(*p1)
+        half = (t0 + t1) / 2
+
+        def _unmapped(pixel):
+            return pixel[0] is None or pixel[1] is None
+
+        # Broken axes return (None, None) inside omitted intervals.
+        # A long gap must not be binary-searched down to machine precision:
+        # both ends unmapped, and the midpoint too, means this span stays omitted.
+        if _unmapped(pixel0) or _unmapped(pixel1):
+            if abs(t1 - t0) < 1e-4:
+                return [None]
+            if _unmapped(pixel0) and _unmapped(pixel1):
+                mid = parent.pixel(*self.function(half))
+                if _unmapped(mid):
+                    return [None]
+            return (
+                self.__half__(t0, half, parent, fidelity)
+                + [None]
+                + self.__half__(half, t1, parent, fidelity)
+            )
 
         diff = vlen(vdiff(pixel0, pixel1)) * fidelity
 
         if diff > 10:
             badPoints = not parent.inside(*pixel0) or not parent.inside(*pixel1)
-            half = (t0 + t1) / 2
             
             if badPoints:
                 return self.__half__(t0, half, parent, fidelity) + [None] + self.__half__(half, t1, parent, fidelity)

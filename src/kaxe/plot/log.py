@@ -154,6 +154,12 @@ class LogPlot(Plot):
         self.firstAxis.checkCrossOvers(self,self.secondAxis)
         self.secondAxis.checkCrossOvers(self, self.firstAxis)
     
+    def breakx(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        raise NotImplementedError("breakx is not supported on logarithmic plots")
+
+    def breaky(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        raise NotImplementedError("breaky is not supported on logarithmic plots")
+
     # translations
     def pixel(self, x:int, y:int) -> tuple:
         """

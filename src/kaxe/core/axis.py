@@ -92,6 +92,23 @@ class Axis(AttrObject):
         returns pixel value between start point and end point
         """
 
+        broken = getattr(self, "_broken_scale", None)
+        if broken is not None and broken.has_breaks:
+            compressed = broken.compress(x)
+            if compressed is None:
+                # Place gap queries at the matching gap centre so callers that
+                # only need a nearby pixel (e.g. overlap checks) still work.
+                compressed = 0.0
+                for i, (lo, hi) in enumerate(broken.breaks):
+                    if lo <= x <= hi and i < len(broken.gaps):
+                        compressed = broken.gaps[i][2]
+                        break
+            total = broken.total_length if broken.total_length else 1.0
+            frac = compressed / total
+            v = vdiff(self.startPos, self.endPos)
+            v = vectorScalar(v, frac)
+            return addVector((self.shapeLine.x0, self.shapeLine.y0), v)
+
         v = vdiff(self.startPos, self.endPos)
         v = vectorScalar(v, (x-self.startNumber)/self.realLength)
         v = addVector((self.shapeLine.x0, self.shapeLine.y0), v)

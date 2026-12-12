@@ -67,7 +67,12 @@ class DoubleAxisPlot(Plot):
         self.thirdAxis = Axis((0,1), (1,0), 'yNumbers')
         self.thirdTitle = None
         self.offset.append(0)
-        
+
+    def breakx(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        raise NotImplementedError("breakx is not supported on double-axis plots")
+
+    def breaky(self, lo, hi, *, mark="slash", widths=None, gap=None):
+        raise NotImplementedError("breaky is not supported on double-axis plots")
 
     def __prepare__(self):
         # finish making plot
