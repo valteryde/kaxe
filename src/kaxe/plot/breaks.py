@@ -304,6 +304,7 @@ class BrokenScale:
 
 
 def mark_extents(
+    gap_px: float,
     tick_length: float,
     font_size: float = 0.0,
     *,
@@ -312,11 +313,13 @@ def mark_extents(
 ) -> Tuple[float, float]:
     """Screen size of the break symbol: ``(width, height)``.
 
-    The symbol straddles the spine. Its size follows the axis type and the
-    ticks. A short gap does not shrink it.
+    The height off the spine follows the type, so the symbol stays a mark and
+    not a kink in the axis. Only the length along the gap shrinks, and it
+    keeps white on both sides so it does not meet the spine.
     """
     font = max(float(font_size or 0.0), 12.0)
     tick = max(float(tick_length), 12.0)
+    gap = max(float(gap_px), 1.0)
     if normalize_mark(mark) == "wave":
         # One sine, about a line of type long and half of that tall.
         across = max(tick * 1.15, font * 0.55)
@@ -324,6 +327,10 @@ def mark_extents(
     else:
         across = max(tick * 1.35, font * 0.48)
         along = max(across * 0.72, tick * 1.6)
+    # Leave white between the symbol and the axis ends.
+    room = gap * 0.62
+    if along > room:
+        along = room
     if along_is_height:
         return across, along
     return along, across

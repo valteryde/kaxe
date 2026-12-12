@@ -164,14 +164,12 @@ def test_widths_ignored_when_segment_count_changes():
 
 
 @unit()
-def test_break_mark_size_follows_the_font():
-    # A short gap must not be an input. The same type produces the same symbol.
-    large = mark_extents(15, 114, along_is_height=False, mark="wave")
-    again = mark_extents(15, 114, along_is_height=False, mark="wave")
-    small = mark_extents(15, 20, along_is_height=False, mark="wave")
-    assert large == again
-    along, across = large
-    assert along > 100 and across > 50
-    assert along > small[0] * 2 and across > small[1] * 2
-    # Taller than the default tick, because the type is the larger of the two.
-    assert across > 15 * 1.15
+def test_break_mark_shrinks_into_a_short_gap():
+    open_gap = mark_extents(400, 15, 114, along_is_height=False, mark="wave")
+    short_gap = mark_extents(30, 15, 114, along_is_height=False, mark="wave")
+    assert open_gap[0] > 100 and open_gap[1] > 50
+    # Length fits in the gap with white on both sides. Height stays put,
+    # so a short cut is still a symbol and not a kink in the spine.
+    assert short_gap[0] <= 30 * 0.62 + 1e-6
+    assert short_gap[0] < open_gap[0]
+    assert short_gap[1] == open_gap[1]

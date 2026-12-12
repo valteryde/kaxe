@@ -501,15 +501,17 @@ class Plot(Window):
         self._clear_labels_from_break_marks(axis, scale_map)
 
     def _clear_labels_from_break_marks(self, axis, scale_map: BrokenScale):
-        """Move numbers off a break symbol. The symbol is not sized to the gap."""
+        """Move numbers off a break symbol when the symbol still meets them."""
         horizontal = axis.numberOnAxisGoalReference == "xNumbers"
         font = float(self.getAttr("fontSize") or 50)
         tick = float(self.getAttr("marker.tickLength") or 15)
         pad = max(6.0, font * 0.12)
+        axis_scale = self.scale[0] if horizontal else self.scale[1]
         boxes = []
-        for (lo, hi), (_gap_start, _gap_end, _gap_mid, mark) in zip(scale_map.breaks, scale_map.gaps):
+        for (lo, hi), (gap_start, gap_end, _gap_mid, mark) in zip(scale_map.breaks, scale_map.gaps):
+            gap_px = abs(gap_end - gap_start) * axis_scale
             width, height = mark_extents(
-                tick, font, along_is_height=not horizontal, mark=mark,
+                gap_px, tick, font, along_is_height=not horizontal, mark=mark,
             )
             cx, cy = axis.get((float(lo) + float(hi)) / 2.0)
             boxes.append((float(cx), float(cy), float(width), float(height)))
@@ -612,6 +614,26 @@ class Plot(Window):
                 4,
             )
 
+        def open_spine(cx, cy, span, horizontal):
+            """Cover the spine beside the symbol so the line does not run into it."""
+            margin = max(font_size * 0.22, axis_width * 4.0, 14.0)
+            cover = axis_width + 8.0
+            half = span / 2.0
+            for side in (-1.0, 1.0):
+                edge = (cx if horizontal else cy) + side * half
+                if horizontal:
+                    x0 = edge - margin if side < 0 else edge
+                    self.addDrawingFunction(
+                        shapes.Rectangle(x0, cy - cover / 2.0, margin, cover, color=bg),
+                        4,
+                    )
+                else:
+                    y0 = edge - margin if side < 0 else edge
+                    self.addDrawingFunction(
+                        shapes.Rectangle(cx - cover / 2.0, y0, cover, margin, color=bg),
+                        4,
+                    )
+
         # Real spines, plus the opposite frame edge so the cut is a pair.
         x_axis_y = float(self.firstAxis.startPos[1])
         y_axis_x = float(self.secondAxis.startPos[0])
@@ -632,19 +654,23 @@ class Plot(Window):
                 draw_gap_mask(self, lo, bottom - bleed, hi, top + bleed, bg, z=3, pad=bleed)
             for spine_y in (x_axis_y, x_far):
                 cursor = left
+                placed = []
                 for lo, hi, cx, mark in pieces:
                     hseg(cursor, lo, spine_y)
                     along, across = mark_extents(
-                        tick_length, font_size, along_is_height=False, mark=mark,
+                        hi - lo, tick_length, font_size, along_is_height=False, mark=mark,
                     )
+                    placed.append((cx, mark, along, across))
+                    cursor = hi
+                hseg(cursor, right, spine_y)
+                for cx, mark, along, across in placed:
                     draw_break_mark(
                         self, mark, cx, spine_y,
                         color=axis_color, width=axis_width,
                         along=along, across=across, z=5,
                     )
+                    open_spine(cx, spine_y, along, True)
                     self.include(cx, spine_y, along, across)
-                    cursor = hi
-                hseg(cursor, right, spine_y)
 
         if y_map is not None and y_map.has_breaks:
             pieces = []
@@ -658,19 +684,23 @@ class Plot(Window):
                 draw_gap_mask(self, left - bleed, lo, right + bleed, hi, bg, z=3, pad=bleed)
             for spine_x in (y_axis_x, y_far):
                 cursor = bottom
+                placed = []
                 for lo, hi, cy, mark in pieces:
                     vseg(spine_x, cursor, lo)
                     screen_w, screen_h = mark_extents(
-                        tick_length, font_size, along_is_height=True, mark=mark,
+                        hi - lo, tick_length, font_size, along_is_height=True, mark=mark,
                     )
+                    placed.append((cy, mark, screen_w, screen_h))
+                    cursor = hi
+                vseg(spine_x, cursor, top)
+                for cy, mark, screen_w, screen_h in placed:
                     draw_break_mark(
                         self, mark, spine_x, cy,
                         color=axis_color, width=axis_width,
                         along=screen_h, across=screen_w, z=5, vertical=True,
                     )
+                    open_spine(spine_x, cy, screen_h, False)
                     self.include(spine_x, cy, screen_w, screen_h)
-                    cursor = hi
-                vseg(spine_x, cursor, top)
 
     def __bakeZoomInset__(self, zoom):
         """Bake zoom plot and return rendered surface. Finalizes main objects with zoom view when includeMain."""
