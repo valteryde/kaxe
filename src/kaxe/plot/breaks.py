@@ -28,6 +28,32 @@ def _clip_interval(lo: float, hi: float, d0: float, d1: float) -> Optional[Break
     return (float(a), float(b))
 
 
+def readable_shares(weights: Sequence[float], floor: float = 0.28) -> List[float]:
+    """Lift very short segments so a plateau is not drawn as a sliver."""
+    fracs = [max(float(w), 1e-12) for w in weights]
+    total = sum(fracs) or 1.0
+    fracs = [w / total for w in fracs]
+    n = len(fracs)
+    if n <= 1:
+        return fracs
+    floor = min(floor, 0.9 / n)
+    for _ in range(n):
+        small = [i for i, frac in enumerate(fracs) if frac < floor - 1e-12]
+        if not small:
+            break
+        large = [i for i in range(n) if i not in small]
+        large_mass = sum(fracs[i] for i in large)
+        deficit = sum(floor - fracs[i] for i in small)
+        if large_mass <= deficit + 1e-9:
+            return [1.0 / n] * n
+        for i in small:
+            fracs[i] = floor
+        scale = (1.0 - floor * len(small)) / large_mass
+        for i in large:
+            fracs[i] *= scale
+    return fracs
+
+
 def merge_intervals(intervals: Iterable[BreakInterval]) -> List[BreakInterval]:
     items = sorted((float(a), float(b)) for a, b in intervals if b > a)
     if not items:
@@ -78,7 +104,7 @@ class BrokenScale:
         data_max: float,
         breaks: Sequence[AxisBreak],
         *,
-        default_gap: float = 0.05,
+        default_gap: float = 0.12,
     ):
         d0 = float(min(data_min, data_max))
         d1 = float(max(data_min, data_max))
@@ -156,7 +182,7 @@ class BrokenScale:
         if widths is not None and len(widths) != len(visible):
             widths = None
         if widths is None:
-            weights = [max(hi - lo, 1e-12) for lo, hi in visible]
+            weights = readable_shares([max(hi - lo, 1e-12) for lo, hi in visible])
         else:
             weights = [float(w) for w in widths]
         weight_sum = sum(weights) or 1.0
@@ -277,10 +303,58 @@ class BrokenScale:
         ]
 
 
+# Geometry in units of ``scale``. Slash is taller than it is wide.
+_SLASH_DX = 2.4
+_SLASH_DY = 7.2
+_SLASH_OX = 1.8
+_WAVE_WIDTH = 13.0
+_WAVE_AMP = 6.4
+
+
+def _along_units(mark: str, vertical: bool) -> float:
+    kind = normalize_mark(mark)
+    if kind == "wave":
+        return _WAVE_WIDTH
+    if vertical:
+        return 2.0 * _SLASH_DY
+    return 2.0 * (_SLASH_DX + _SLASH_OX)
+
+
+def mark_perp_extent(mark: str, scale: float, *, vertical: bool = False) -> float:
+    """How far the mark sticks out from the spine, perpendicular to the axis."""
+    kind = normalize_mark(mark)
+    if kind == "wave":
+        return _WAVE_AMP * scale
+    if vertical:
+        return (_SLASH_DX + _SLASH_OX) * scale
+    return _SLASH_DY * scale
+
+
+def mark_scale(
+    mark: str,
+    gap_px: float,
+    tick_length: float,
+    *,
+    vertical: bool = False,
+    font_size: float = 0.0,
+) -> float:
+    """Fit the mark in the gap, about the size of an axis tick.
+
+    ``font_size`` reserves room so the numbers at the break edges stay clear
+    of the glyph.
+    """
+    along = _along_units(mark, vertical)
+    from_tick = max(float(tick_length), 12.0) / 7.0
+    reserve = 1.35 * float(font_size or 0.0)
+    usable = max(float(gap_px) - reserve, float(gap_px) * 0.36, 1.0)
+    from_gap = usable * 0.8 / along
+    return max(1.0, min(from_tick, from_gap))
+
+
 def slash_segments(cx: float, cy: float, scale: float = 1.0) -> List[Tuple[float, float, float, float]]:
-    dx = 2.4 * scale
-    dy = 6.5 * scale
-    ox = 1.8 * scale
+    dx = _SLASH_DX * scale
+    dy = _SLASH_DY * scale
+    ox = _SLASH_OX * scale
     return [
         (cx - dx - ox, cy + dy, cx + dx - ox, cy - dy),
         (cx - dx + ox, cy + dy, cx + dx + ox, cy - dy),
@@ -295,8 +369,8 @@ def wave_path_points(
     *,
     vertical: bool = False,
 ) -> List[Tuple[float, float]]:
-    width = 13.0 * scale
-    amp = 3.2 * scale
+    width = _WAVE_WIDTH * scale
+    amp = _WAVE_AMP * scale
     pts = []
     for i in range(steps + 1):
         t = i / steps

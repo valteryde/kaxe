@@ -45,10 +45,11 @@ def test_broken_scale_compress_skips_gap():
 @unit()
 def test_broken_scale_proportional_without_widths():
     scale = BrokenScale(0, 2, [AxisBreak(1.2, 1.8, mark="wave")])
-    # Kept spans: 1.2 and 0.2 → left segment much wider in compressed space.
+    # Kept spans are 1.2 and 0.2. The short piece is lifted so it stays readable.
     left_span = scale.segments[0][3] - scale.segments[0][2]
     right_span = scale.segments[1][3] - scale.segments[1][2]
-    assert left_span > right_span * 3
+    assert left_span > right_span
+    assert right_span / (left_span + right_span) >= 0.22
 
 
 @unit()
@@ -98,6 +99,9 @@ def test_breakx_pixel_mapping_monotonic():
     assert p0[0] < p_left[0] < p_right[0] < p_end[0]
     # Gap opens a pixel hole between the kept edges.
     assert p_right[0] - p_left[0] > 1
+    labels = [m.x for m in plot.firstAxis.markers]
+    for edge in (0, 1.2, 1.8, 2):
+        assert any(abs(x - edge) <= 1e-6 for x in labels)
 
 
 @unit()

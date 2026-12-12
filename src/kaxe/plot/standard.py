@@ -11,7 +11,15 @@ import logging
 from ..core.axis import *
 from .zoom import ZoomInset
 from .zoom_connector import connector_placement, compute_render_scale
-from .breaks import AxisBreak, BrokenScale, draw_break_mark, draw_gap_mask
+from ..core.round import koundTeX
+from .breaks import (
+    AxisBreak,
+    BrokenScale,
+    draw_break_mark,
+    draw_gap_mask,
+    mark_perp_extent,
+    mark_scale,
+)
 
 XYPLOT = 'xy'
 
@@ -149,7 +157,9 @@ class Plot(Window):
             Relative widths of the visible segments around the breaks. Length
             must equal one more than the number of x-breaks after this call.
         gap : float, optional
-            Fraction of the axis length reserved for each break (default 0.05).
+            Fraction of the axis reserved for each break (default 0.12).
+            Omitted ``widths`` still follow the data, but a short piece is
+            given at least about a quarter of the axis so it stays readable.
 
         Examples
         --------
@@ -367,6 +377,32 @@ class Plot(Window):
         if self.firstTitle: self.firstAxis.addTitle(self.firstTitle, self)
         if self.secondTitle: self.secondAxis.addTitle(self.secondTitle, self)
 
+    def _segment_tick_markers(self, part, lo, hi, pixel_len, font):
+        """Keep automatic ticks, always label the segment edges, drop crowded ones."""
+        markers = list(part)
+        for edge in (float(lo), float(hi)):
+            if any(abs(m["pos"] - edge) <= 1e-7 * max(1.0, abs(edge)) for m in markers):
+                continue
+            markers.append({"text": koundTeX(edge), "pos": edge, "style": []})
+        markers.sort(key=lambda m: m["pos"])
+        if len(markers) <= 2 or pixel_len <= 0:
+            return markers
+        span = abs(float(hi) - float(lo)) or 1.0
+        min_px = max(float(font) * 2.15, 1.0)
+
+        def px(a, b):
+            return abs(a - b) / span * pixel_len
+
+        kept = [markers[0]]
+        for marker in markers[1:-1]:
+            if px(marker["pos"], kept[-1]["pos"]) >= min_px and px(marker["pos"], hi) >= min_px:
+                kept.append(marker)
+        end = markers[-1]
+        if px(end["pos"], kept[-1]["pos"]) < min_px and len(kept) > 1:
+            kept.pop()
+        kept.append(end)
+        return kept
+
     def _addMarkersBroken_(self, axis, scale_map: BrokenScale):
         """Add automatic markers on each visible segment; skip omitted intervals."""
         axis.setAttrMap(self.attrmap)
@@ -389,6 +425,9 @@ class Plot(Window):
         # Marker step logic is linear in data space per segment; disable the
         # piecewise getter while computing each piece.
         axis._broken_scale = None
+        count_key = axis.numberOnAxisGoalReference
+        font = float(self.getAttr("fontSize") or 50)
+        explicit = self.getAttr(count_key)
         for lo, hi, _c0, _c1 in scale_map.segments:
             axis.addStartAndEnd(lo, hi)
             p0 = spine_point(lo)
@@ -396,8 +435,15 @@ class Plot(Window):
             axis.setPos(p0, p1)
             axis.shapeLine.x0, axis.shapeLine.y0 = p0[0], p0[1]
             axis.shapeLine.x1, axis.shapeLine.y1 = p1[0], p1[1]
-            part = axis.computeMarkersAutomatic(self)
-            for marker in part:
+            pixel_len = vlen(vdiff(p0, p1))
+            fit = max(2, int(pixel_len // max(font * 2.4, 1.0)))
+            goal = max(2, min(int(explicit), fit)) if explicit else fit
+            axis.setAttr(count_key, goal)
+            try:
+                part = axis.computeMarkersAutomatic(self)
+            finally:
+                axis.__attrs__.pop(count_key, None)
+            for marker in self._segment_tick_markers(part, lo, hi, pixel_len, font):
                 if scale_map.in_gap(marker["pos"]):
                     continue
                 markers.append(marker)
@@ -459,9 +505,14 @@ class Plot(Window):
         bg = self.getAttr("backgroundColor")
         axis_color = self.firstAxis.getAttr("axisColor")
         axis_width = max(1, int(self.firstAxis.getAttr("width") or 2))
+        tick_length = float(self.getAttr("marker.tickLength") or 15)
         font = float(self.getAttr("fontSize") or 50)
-        mark_scale = max(font / 50.0, 0.75)
         left, bottom, right, top = self.windowBox
+
+        def inward(spine, a, b, extent):
+            center = (a + b) / 2.0
+            direction = 1.0 if center >= spine else -1.0
+            return spine + direction * extent
 
         def compressed_to_pixel_x(compressed):
             return compressed * self.scale[0] - self.offset[0] + self.padding[0]
@@ -480,13 +531,18 @@ class Plot(Window):
                 x1 = compressed_to_pixel_x(gap_end)
                 draw_gap_mask(self, x0, bottom, x1, top, bg, z=3)
                 cx = compressed_to_pixel_x(gap_mid)
+                fitted = mark_scale(mark, abs(x1 - x0), tick_length, font_size=font)
+                # Keep the stroke inside the frame so it is not clipped on the border.
+                extent = mark_perp_extent(mark, fitted) + axis_width * 1.5
                 draw_break_mark(
-                    self, mark, cx, x_axis_y, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                    self, mark, cx, inward(x_axis_y, bottom, top, extent),
+                    color=axis_color, width=axis_width, scale=fitted, z=4,
                 )
                 opposite = top if abs(x_axis_y - bottom) <= abs(x_axis_y - top) else bottom
                 if abs(opposite - x_axis_y) > 1:
                     draw_break_mark(
-                        self, mark, cx, opposite, color=axis_color, width=axis_width, scale=mark_scale, z=4
+                        self, mark, cx, inward(opposite, bottom, top, extent),
+                        color=axis_color, width=axis_width, scale=fitted, z=4,
                     )
 
         if y_map is not None and y_map.has_breaks:
@@ -495,15 +551,21 @@ class Plot(Window):
                 y1 = compressed_to_pixel_y(gap_end)
                 draw_gap_mask(self, left, y0, right, y1, bg, z=3)
                 cy = compressed_to_pixel_y(gap_mid)
+                fitted = mark_scale(
+                    mark, abs(y1 - y0), tick_length, vertical=True, font_size=font,
+                )
+                extent = mark_perp_extent(mark, fitted, vertical=True) + axis_width * 1.5
                 draw_break_mark(
-                    self, mark, y_axis_x, cy, color=axis_color, width=axis_width,
-                    scale=mark_scale, z=4, vertical=True,
+                    self, mark, inward(y_axis_x, left, right, extent), cy,
+                    color=axis_color, width=axis_width,
+                    scale=fitted, z=4, vertical=True,
                 )
                 opposite = right if abs(y_axis_x - left) <= abs(y_axis_x - right) else left
                 if abs(opposite - y_axis_x) > 1:
                     draw_break_mark(
-                        self, mark, opposite, cy, color=axis_color, width=axis_width,
-                        scale=mark_scale, z=4, vertical=True,
+                        self, mark, inward(opposite, left, right, extent), cy,
+                        color=axis_color, width=axis_width,
+                        scale=fitted, z=4, vertical=True,
                     )
 
     def __bakeZoomInset__(self, zoom):
