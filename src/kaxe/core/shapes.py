@@ -464,7 +464,11 @@ class Polygon(Shape):
         super().__init__()
         if batch: batch.add(self)
 
-        points = list(map(lambda p: tuple(map(int, p)), points))
+        # Raster uses integer pixels. Vector export keeps the original
+        # coordinates so a PDF fill meets the stroke instead of stepping
+        # off it by a pixel and opening a crack.
+        vector_points = [(float(p[0]), float(p[1])) for p in points]
+        points = [(int(p[0]), int(p[1])) for p in vector_points]
 
         xs = [p[0] for p in points]
         ys = [p[1] for p in points]
@@ -481,6 +485,7 @@ class Polygon(Shape):
         imgdraw = ImageDraw.ImageDraw(self.img)
         
         self.points = list(map(lambda p: (p[0]-mincorner[0], p[1]-mincorner[1]), points))
+        self._vector_points = [(px - self.x, py - self.y) for px, py in vector_points]
 
         imgdraw.polygon(self.points, fill = self.color)
 
@@ -495,7 +500,7 @@ class Polygon(Shape):
         return [self.width, self.height]
 
     def drawSvg(self, doc: SvgDocument):
-        absolute = [(px + self.x, py + self.y) for px, py in self.points]
+        absolute = [(px + self.x, py + self.y) for px, py in self._vector_points]
         doc.add_polygon(absolute, self.color)
 
 

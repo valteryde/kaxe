@@ -307,25 +307,39 @@ class SvgDocument:
         end_deg: float,
         color: tuple,
     ) -> None:
-        """Filled pie wedge; angles follow PIL pieslice convention (0=3 o'clock, CCW)."""
+        """Filled pie wedge. Angles match Pillow pieslice: 0 at 3 o'clock, clockwise in y-down."""
         svg_cy = self.flip_y(cy)
-        start_rad = math.radians(start_deg)
-        end_rad = math.radians(end_deg)
 
-        x0 = cx + radius * math.cos(start_rad)
-        y0 = svg_cy - radius * math.sin(start_rad)
-        x1 = cx + radius * math.cos(end_rad)
-        y1 = svg_cy - radius * math.sin(end_rad)
+        # +sin, not -sin. Pillow measures clockwise on a y-down canvas. A minus
+        # mirrors the wedge, and sweep 1 then walks the other circle (a star).
+        def _at(deg: float) -> tuple[float, float]:
+            rad = math.radians(deg)
+            return cx + radius * math.cos(rad), svg_cy + radius * math.sin(rad)
 
-        delta = (end_deg - start_deg) % 360
-        large_arc = 1 if delta > 180 else 0
-        sweep = 1 if delta > 0 else 0
-
+        span = end_deg - start_deg
         fill, opacity = rgba_to_svg(color)
-        d = (
-            f"M {cx},{svg_cy} L {x0},{y0} "
-            f"A {radius},{radius} 0 {large_arc},{sweep} {x1},{y1} Z"
-        )
+        # A full turn starts and ends on the same point. One SVG arc of that
+        # span is empty, so the wedge becomes a hairline. Two semicircles cover it.
+        turns = span / 360.0
+        if span > 0 and round(turns) >= 1 and math.isclose(turns, round(turns), abs_tol=1e-6):
+            x0, y0 = _at(start_deg)
+            xm, ym = _at(start_deg + 180)
+            x1, y1 = _at(start_deg + 360)
+            d = (
+                f"M {cx},{svg_cy} L {x0},{y0} "
+                f"A {radius},{radius} 0 0,1 {xm},{ym} "
+                f"A {radius},{radius} 0 0,1 {x1},{y1} Z"
+            )
+        else:
+            x0, y0 = _at(start_deg)
+            x1, y1 = _at(end_deg)
+            delta = span % 360
+            large_arc = 1 if delta > 180 else 0
+            sweep = 1 if delta > 0 else 0
+            d = (
+                f"M {cx},{svg_cy} L {x0},{y0} "
+                f"A {radius},{radius} 0 {large_arc},{sweep} {x1},{y1} Z"
+            )
         attribs: dict[str, str] = {"d": d, "fill": fill}
         if opacity is not None:
             attribs["opacity"] = str(opacity)

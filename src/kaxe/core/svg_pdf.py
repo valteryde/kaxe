@@ -28,6 +28,166 @@ _TRANSFORM_RE = re.compile(
     r"(translate|rotate|matrix)\s*\(([^)]*)\)"
 )
 _PATH_CMD_RE = re.compile(r"([MLCAZ])\s*([^MLCAZ]*)", re.IGNORECASE)
+_CLIP_URL_RE = re.compile(r"url\(#([^)]+)\)")
+
+# Hairline stroke in the fill color. PDF rasterizers antialias each edge
+# against the background, so two abutting fills leave a bright crack.
+# A 1px round stroke covers that crack and does not throw a miter spike.
+_FILL_SEAM = 1.0
+
+_LINE_CAP = {"butt": 0, "round": 1, "square": 2}
+_LINE_JOIN = {"miter": 0, "mitre": 0, "round": 1, "bevel": 2}
+
+
+def _line_cap(el: ET.Element) -> int:
+    name = (_attr(el, "stroke-linecap") or "butt").strip().lower()
+    return _LINE_CAP.get(name, 0)
+
+
+def _line_join(el: ET.Element) -> int:
+    name = (_attr(el, "stroke-linejoin") or "miter").strip().lower()
+    return _LINE_JOIN.get(name, 0)
+
+
+def _opacity_value(value: Optional[str]) -> float:
+    if value is None or value == "":
+        return 1.0
+    return float(value)
+
+
+def _fill_mode_value(el: ET.Element):
+    """SVG's default fill rule is nonzero. ReportLab's default is even-odd."""
+    from reportlab.pdfgen.canvas import FILL_EVEN_ODD, FILL_NON_ZERO
+
+    rule = (_attr(el, "fill-rule") or "nonzero").lower().replace("-", "")
+    if rule == "evenodd":
+        return FILL_EVEN_ODD
+    return FILL_NON_ZERO
+
+
+def _set_line_style(shape, el: ET.Element, *, cap: Optional[int] = None, join: Optional[int] = None) -> None:
+    shape.strokeLineCap = _line_cap(el) if cap is None else cap
+    shape.strokeLineJoin = _line_join(el) if join is None else join
+
+
+def _apply_closed_fill(shape, el: ET.Element, *, point_count: Optional[int] = None, seal: bool = True) -> None:
+    """Fill, and stroke opaque shapes so neighboring edges do not crack apart."""
+    opacity = _attr(el, "opacity")
+    fill_attr = _attr(el, "fill")
+    stroke_attr = _attr(el, "stroke")
+    shape.fillMode = _fill_mode_value(el)
+
+    has_fill = bool(fill_attr) and fill_attr != "none"
+    has_stroke = bool(stroke_attr) and stroke_attr != "none"
+    fill_opacity = _attr(el, "fill-opacity") or opacity
+    if has_fill:
+        shape.fillColor = _rl_color(fill_attr, fill_opacity)
+    else:
+        shape.fillColor = None
+
+    if has_stroke:
+        stroke_opacity = _attr(el, "stroke-opacity") or opacity
+        shape.strokeColor = _rl_color(stroke_attr, stroke_opacity)
+        shape.strokeWidth = _parse_float(_attr(el, "stroke-width"), 1.0)
+        _set_line_style(shape, el)
+        return
+
+    shape.strokeColor = None
+    _set_line_style(shape, el)
+    if (
+        seal
+        and has_fill
+        and _opacity_value(fill_opacity) >= 0.999
+        and (point_count is None or point_count >= 6)
+    ):
+        shape.strokeColor = shape.fillColor
+        shape.strokeWidth = _FILL_SEAM
+        _set_line_style(shape, el, cap=1, join=1)
+
+
+def _circular_arc_cubics(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    radius: float,
+    large_arc: bool,
+    sweep: bool,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """SVG circular arc as cubic beziers, each spanning at most 90 degrees.
+
+    Endpoint parameterization follows the SVG spec so the curve starts on
+    ``(x1, y1)`` and ends on ``(x2, y2)``. A polyline through sample points
+    facets the arc and misses the shared edge of the next slice.
+    """
+    radius = abs(float(radius))
+    if radius == 0.0 or (x1 == x2 and y1 == y2):
+        return []
+
+    rx = ry = radius
+    dx = (x1 - x2) / 2.0
+    dy = (y1 - y2) / 2.0
+    lam = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry)
+    if lam > 1.0:
+        scale = math.sqrt(lam)
+        rx *= scale
+        ry *= scale
+
+    sign = -1.0 if bool(large_arc) == bool(sweep) else 1.0
+    num = rx * rx * ry * ry - rx * rx * dy * dy - ry * ry * dx * dx
+    den = rx * rx * dy * dy + ry * ry * dx * dx
+    sq = math.sqrt(max(0.0, num / den)) if den > 0.0 else 0.0
+    cxp = sign * sq * (rx * dy / ry)
+    cyp = sign * sq * (-ry * dx / rx)
+    cx = cxp + (x1 + x2) / 2.0
+    cy = cyp + (y1 + y2) / 2.0
+
+    def _ang(ux: float, uy: float, vx: float, vy: float) -> float:
+        return math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+
+    vx1 = (dx - cxp) / rx
+    vy1 = (dy - cyp) / ry
+    vx2 = (-dx - cxp) / rx
+    vy2 = (-dy - cyp) / ry
+    theta1 = _ang(1.0, 0.0, vx1, vy1)
+    dtheta = _ang(vx1, vy1, vx2, vy2)
+    if not sweep and dtheta > 0.0:
+        dtheta -= 2.0 * math.pi
+    elif sweep and dtheta < 0.0:
+        dtheta += 2.0 * math.pi
+
+    steps = max(1, int(math.ceil(abs(dtheta) / (math.pi / 2.0) - 1e-12)))
+    delta = dtheta / steps
+    curves = []
+    for i in range(steps):
+        t0 = theta1 + i * delta
+        t1 = t0 + delta
+        k = (4.0 / 3.0) * math.tan(delta / 4.0)
+        curves.append(
+            (
+                cx + rx * (math.cos(t0) - k * math.sin(t0)),
+                cy + ry * (math.sin(t0) + k * math.cos(t0)),
+                cx + rx * (math.cos(t1) + k * math.sin(t1)),
+                cy + ry * (math.sin(t1) - k * math.cos(t1)),
+                cx + rx * math.cos(t1),
+                cy + ry * math.sin(t1),
+            )
+        )
+    return curves
+
+
+def _svg_clip_rects(doc) -> dict[str, tuple[float, float, float, float]]:
+    """Clip ids to SVG ``(x, y, width, height)``, matching ``SvgDocument``."""
+    rects = {}
+    for box, clip_id in doc._clip_defs.items():
+        left, top, right, bottom = (int(v) for v in box)
+        rects[clip_id] = (
+            float(left),
+            float(doc.flip_y(bottom)),
+            float(right - left),
+            float(bottom - top),
+        )
+    return rects
 
 
 def _require_reportlab():
@@ -317,13 +477,38 @@ def _parse_transform(transform: Optional[str]) -> _Matrix:
 
 
 class _PdfBuilder:
-    def __init__(self, width: int, height: int):
+    def __init__(self, width: int, height: int, clips: Optional[dict] = None):
         _require_reportlab()
         from reportlab.graphics.shapes import Drawing
 
+        self.width = width
         self.height = height
         self.drawing = Drawing(width, height)
         self._shapes: list[Any] = []
+        self._clips: dict[str, tuple[float, float, float, float]] = dict(clips or {})
+
+    def _clip_rect_for(self, value: Optional[str]):
+        if not value:
+            return None
+        match = _CLIP_URL_RE.search(value)
+        if match is None:
+            return None
+        return self._clips.get(match.group(1))
+
+    def _make_clip_path(self, rect: tuple[float, float, float, float]):
+        from reportlab.graphics.shapes import Path
+        from reportlab.pdfgen.canvas import FILL_NON_ZERO
+
+        x, y, w, h = rect
+        path = Path(isClipPath=1, strokeColor=None, fillColor=None, fillMode=FILL_NON_ZERO)
+        path.strokeWidth = 0
+        # Same local space as clipped children: SVG y-down, stored as (x, -y).
+        path.moveTo(x, -y)
+        path.lineTo(x + w, -y)
+        path.lineTo(x + w, -(y + h))
+        path.lineTo(x, -(y + h))
+        path.closePath()
+        return path
 
     def _to_rl(
         self,
@@ -363,9 +548,30 @@ class _PdfBuilder:
         tag = _local_tag(el.tag)
         opacity = _attr(el, "opacity")
 
+        if tag == "defs":
+            for child in el:
+                self._render_element(child, matrix, local=local)
+            return
+
+        if tag == "clipPath":
+            clip_id = _attr(el, "id")
+            if not clip_id:
+                return
+            for child in el:
+                if _local_tag(child.tag) != "rect":
+                    continue
+                self._clips[clip_id] = (
+                    _parse_float(_attr(child, "x")),
+                    _parse_float(_attr(child, "y")),
+                    _parse_float(_attr(child, "width")),
+                    _parse_float(_attr(child, "height")),
+                )
+            return
+
         if tag == "g":
             local_transform = _parse_transform(_attr(el, "transform"))
-            if _is_identity(local_transform):
+            clip_rect = self._clip_rect_for(_attr(el, "clip-path"))
+            if _is_identity(local_transform) and clip_rect is None:
                 for child in el:
                     self._render_element(
                         child,
@@ -384,12 +590,14 @@ class _PdfBuilder:
             child_shapes: list[Any] = []
             saved = self._shapes
             self._shapes = child_shapes
+            if clip_rect is not None:
+                self._add(self._make_clip_path(clip_rect))
             for child in el:
                 self._render_element(child, _Matrix(), local=True)
             self._shapes = saved
-            for shape in child_shapes:
-                group.add(shape)
-            if child_shapes:
+            if any(not getattr(shape, "isClipPath", False) for shape in child_shapes):
+                for shape in child_shapes:
+                    group.add(shape)
                 self._add(group)
             return
 
@@ -400,14 +608,14 @@ class _PdfBuilder:
             h = _parse_float(_attr(el, "height"))
             x0, y0 = self._to_rl(matrix, x, y, local=local)
             x1, y1 = self._to_rl(matrix, x + w, y + h, local=local)
+            full_page = abs(w - self.width) < 1.0 and abs(h - self.height) < 1.0
             rect = Rect(
                 min(x0, x1),
                 min(y0, y1),
                 abs(x1 - x0),
                 abs(y1 - y0),
-                fillColor=_rl_color(_attr(el, "fill"), opacity),
-                strokeColor=None,
             )
+            _apply_closed_fill(rect, el, seal=min(w, h) >= 8.0 and not full_page)
             self._add(rect)
             return
 
@@ -416,7 +624,9 @@ class _PdfBuilder:
             x2, y2 = self._to_rl(matrix, _parse_float(_attr(el, "x2")), _parse_float(_attr(el, "y2")), local=local)
             stroke = _rl_color(_attr(el, "stroke"), opacity)
             width = _parse_float(_attr(el, "stroke-width"), 1.0)
-            self._add(Line(x1, y1, x2, y2, strokeColor=stroke, strokeWidth=width))
+            line = Line(x1, y1, x2, y2, strokeColor=stroke, strokeWidth=width, fillColor=None)
+            _set_line_style(line, el)
+            self._add(line)
             return
 
         if tag == "circle":
@@ -448,43 +658,27 @@ class _PdfBuilder:
 
         if tag == "polygon":
             points = self._parse_points(_attr(el, "points"), matrix, local=local)
-            self._add(
-                Polygon(
-                    points,
-                    fillColor=_rl_color(_attr(el, "fill"), opacity),
-                    strokeColor=None,
-                )
-            )
+            polygon = Polygon(points)
+            _apply_closed_fill(polygon, el, point_count=len(points) // 2)
+            self._add(polygon)
             return
 
         if tag == "polyline":
             points = self._parse_points(_attr(el, "points"), matrix, local=local)
-            self._add(
-                PolyLine(
-                    points,
-                    fillColor=None,
-                    strokeColor=_rl_color(_attr(el, "stroke"), opacity),
-                    strokeWidth=_parse_float(_attr(el, "stroke-width"), 1.0),
-                )
+            polyline = PolyLine(
+                points,
+                fillColor=None,
+                strokeColor=_rl_color(_attr(el, "stroke"), opacity),
+                strokeWidth=_parse_float(_attr(el, "stroke-width"), 1.0),
             )
+            _set_line_style(polyline, el)
+            self._add(polyline)
             return
 
         if tag == "path":
             path = self._parse_path(_attr(el, "d"), matrix, local=local)
             if path is not None:
-                fill_attr = _attr(el, "fill")
-                fill_opacity = _attr(el, "fill-opacity") or opacity
-                if fill_attr == "none":
-                    path.fillColor = None
-                else:
-                    path.fillColor = _rl_color(fill_attr, fill_opacity)
-                stroke_attr = _attr(el, "stroke")
-                if stroke_attr and stroke_attr != "none":
-                    stroke_opacity = _attr(el, "stroke-opacity") or opacity
-                    path.strokeColor = _rl_color(stroke_attr, stroke_opacity)
-                    path.strokeWidth = _parse_float(_attr(el, "stroke-width"), 1.0)
-                else:
-                    path.strokeColor = None
+                _apply_closed_fill(path, el)
                 self._add(path)
             return
 
@@ -647,9 +841,10 @@ class _PdfBuilder:
                 )
                 current_x, current_y = end_x, end_y
             elif cmd == "Z":
+                # closePath already returns to the subpath start. An extra
+                # lineTo there is a zero-length segment, and a miter join on
+                # it throws a spike or leaves a hairline gap.
                 current_x, current_y = subpath_start_x, subpath_start_y
-                x, y = self._to_rl(matrix, current_x, current_y, local=local)
-                path.lineTo(x, y)
                 path.closePath()
 
         return path
@@ -668,64 +863,20 @@ class _PdfBuilder:
         *,
         local: bool = False,
     ) -> None:
-        dx = x2 - x1
-        dy = y2 - y1
-        dist = math.hypot(dx, dy)
-        if dist == 0 or radius == 0:
+        curves = _circular_arc_cubics(x1, y1, x2, y2, radius, large_arc, sweep)
+        if not curves:
             x, y = self._to_rl(matrix, x2, y2, local=local)
             path.lineTo(x, y)
             return
 
-        dist = min(dist, 2 * radius)
-        mid_x = (x1 + x2) / 2
-        mid_y = (y1 + y2) / 2
-        chord = dist / 2
-        sagitta_sq = max(radius * radius - chord * chord, 0.0)
-        sagitta = math.sqrt(sagitta_sq)
-
-        perp_x = -(y2 - y1) / dist
-        perp_y = (x2 - x1) / dist
-
-        cx1 = mid_x + perp_x * sagitta
-        cy1 = mid_y + perp_y * sagitta
-        cx2 = mid_x - perp_x * sagitta
-        cy2 = mid_y - perp_y * sagitta
-
-        start1 = math.atan2(y1 - cy1, x1 - cx1)
-        end1 = math.atan2(y2 - cy1, x2 - cx1)
-        start2 = math.atan2(y1 - cy2, x1 - cx2)
-        end2 = math.atan2(y2 - cy2, x2 - cx2)
-
-        def arc_span(start: float, end: float) -> float:
-            span = end - start
-            if sweep and span < 0:
-                span += 2 * math.pi
-            if not sweep and span > 0:
-                span -= 2 * math.pi
-            return abs(span)
-
-        use_first = arc_span(start1, end1) > math.pi
-        if large_arc:
-            cx, cy, start, end = (
-                (cx1, cy1, start1, end1) if use_first else (cx2, cy2, start2, end2)
-            )
-        else:
-            cx, cy, start, end = (
-                (cx1, cy1, start1, end1) if not use_first else (cx2, cy2, start2, end2)
-            )
-
-        if sweep and end < start:
-            end += 2 * math.pi
-        if not sweep and end > start:
-            end -= 2 * math.pi
-
-        steps = max(8, int(abs(end - start) / (math.pi / 16)))
-        for i in range(1, steps + 1):
-            t = start + (end - start) * (i / steps)
-            px = cx + radius * math.cos(t)
-            py = cy + radius * math.sin(t)
-            x, y = self._to_rl(matrix, px, py, local=local)
-            path.lineTo(x, y)
+        last = len(curves) - 1
+        for i, (c1x, c1y, c2x, c2y, ex, ey) in enumerate(curves):
+            if i == last:
+                ex, ey = x2, y2
+            p1 = self._to_rl(matrix, c1x, c1y, local=local)
+            p2 = self._to_rl(matrix, c2x, c2y, local=local)
+            p3 = self._to_rl(matrix, ex, ey, local=local)
+            path.curveTo(p1[0], p1[1], p2[0], p2[1], p3[0], p3[1])
 
     def build(self, elements: list[ET.Element]):
         identity = _Matrix()
@@ -740,7 +891,7 @@ def document_to_pdf(doc: "SvgDocument") -> bytes:
     _register_fondi_fonts()
     from reportlab.graphics import renderPDF
 
-    builder = _PdfBuilder(doc.width, doc.height)
+    builder = _PdfBuilder(doc.width, doc.height, _svg_clip_rects(doc))
     drawing = builder.build(doc._elements)
     buf = io.BytesIO()
     renderPDF.drawToFile(drawing, buf)

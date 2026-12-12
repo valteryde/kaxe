@@ -18,6 +18,89 @@ from ...core.bounds import (
 from ...plot import identities
 from random import randint
 
+
+def _same_point(a, b, eps: float = 1e-6) -> bool:
+    return abs(a[0] - b[0]) <= eps and abs(a[1] - b[1]) <= eps
+
+
+def _axis_cross_x(p0, p1, axis_y: float) -> float:
+    x0, y0 = p0
+    x1, y1 = p1
+    dy = y1 - y0
+    if abs(dy) < 1e-12:
+        return x1
+    t = (axis_y - y0) / dy
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return x0 + t * (x1 - x0)
+
+
+def _clean_ring(points) -> list:
+    cleaned = []
+    for point in points:
+        if not cleaned or not _same_point(point, cleaned[-1]):
+            cleaned.append(point)
+    if len(cleaned) >= 2 and _same_point(cleaned[0], cleaned[-1]):
+        cleaned.pop()
+    return cleaned
+
+
+def _polygon_area(points) -> float:
+    area = 0.0
+    count = len(points)
+    for i in range(count):
+        x0, y0 = points[i]
+        x1, y1 = points[(i + 1) % count]
+        area += x0 * y1 - x1 * y0
+    return abs(area) * 0.5
+
+
+def _polygons_under_curve(segments, axis_y) -> list:
+    """Simple polygons for the area between a sampled curve and ``axis_y``.
+
+    Each segment is ``(above, current, previous)`` in sample order. The outline
+    follows the curve in that order and closes along the axis. A crossing splits
+    the outline at the intersection, so the path does not double back on itself.
+    Doubling back leaves hairline gaps under an even-odd fill and, with sparse
+    samples, triangular spikes.
+    """
+    axis = float(axis_y)
+    polygons = []
+    curve: list = []
+
+    def finish() -> None:
+        if len(curve) < 2:
+            curve.clear()
+            return
+        start = curve[0]
+        end = curve[-1]
+        ring = _clean_ring([*curve, (end[0], axis), (start[0], axis)])
+        curve.clear()
+        if len(ring) >= 3 and _polygon_area(ring) > 1e-4:
+            polygons.append(ring)
+
+    for _above, current, previous in segments:
+        current = (float(current[0]), float(current[1]))
+        previous = (float(previous[0]), float(previous[1]))
+        if not curve:
+            curve.append(previous)
+        elif not _same_point(curve[-1], previous):
+            finish()
+            curve.append(previous)
+        if (curve[-1][1] > axis) != (current[1] > axis):
+            cross = (_axis_cross_x(curve[-1], current, axis), axis)
+            if not _same_point(curve[-1], cross):
+                curve.append(cross)
+            finish()
+            curve.append(cross)
+        if not curve or not _same_point(curve[-1], current):
+            curve.append(current)
+    finish()
+    return polygons
+
+
 class Function2D:
     """
     A class to represent a 2D function for plotting
@@ -279,24 +362,9 @@ class Function2D:
         for tf in self.tangentFunctions:
             parent.add(tf)
 
-        # new fills
-        fillAreas = []
-        last = None
-        for top, p1, p2 in fills:
-
-            if top != last:                
-                fillAreas.append({"top":top,"points":[]})
-                last = top
-
-            fillAreas[-1]["points"].append(p1)
-            fillAreas[-1]["points"].append(p2)
-
-        for area in fillAreas:
-            area["points"].append((area["points"][len(area["points"])-1][0], firstaxisy))
-            area["points"].insert(0, (area["points"][0][0], firstaxisy))
-
-        for area in fillAreas:
-            shapes.Polygon(*area["points"], color=self.fillcolor, batch=self.fillbatch)
+        if fills:
+            for polygon in _polygons_under_curve(fills, firstaxisy):
+                shapes.Polygon(*polygon, color=self.fillcolor, batch=self.fillbatch)
 
 
         # translate fully to xyz
