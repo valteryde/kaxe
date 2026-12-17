@@ -27,6 +27,15 @@ def flip_y(y: float, height: int) -> float:
     return height - y
 
 
+def format_svg_number(value: float) -> str:
+    """Shortest decimal that round-trips to 0.001px. Whole pixels stay integers."""
+    rounded = round(float(value), 3)
+    nearest = round(rounded)
+    if abs(rounded - nearest) < 1e-9:
+        return str(int(nearest))
+    return f"{rounded:.3f}".rstrip("0").rstrip(".")
+
+
 def rgba_to_svg(color: tuple) -> tuple[str, Optional[float]]:
     """Return (fill/stroke color string, opacity or None)."""
     r, g, b, a = to_rgba(color)
@@ -352,6 +361,8 @@ class SvgDocument:
         *,
         stroke_color: Optional[tuple] = None,
         stroke_width: float = 0,
+        stroke_linecap: Optional[str] = None,
+        stroke_linejoin: Optional[str] = None,
     ) -> None:
         """Add an arbitrary vector ``<path>`` with ``M``, ``L``, ``C``, ``Z`` commands in kaxe y-up coords."""
         if not commands:
@@ -360,12 +371,14 @@ class SvgDocument:
         for cmd in commands:
             op = cmd[0].upper()
             if op in ("M", "L"):
-                parts.append(f"{op} {round(cmd[1], 3)},{round(self.flip_y(cmd[2]), 3)}")
+                parts.append(
+                    f"{op} {format_svg_number(cmd[1])},{format_svg_number(self.flip_y(cmd[2]))}"
+                )
             elif op == "C":
                 parts.append(
-                    f"C {round(cmd[1], 3)},{round(self.flip_y(cmd[2]), 3)} "
-                    f"{round(cmd[3], 3)},{round(self.flip_y(cmd[4]), 3)} "
-                    f"{round(cmd[5], 3)},{round(self.flip_y(cmd[6]), 3)}"
+                    f"C {format_svg_number(cmd[1])},{format_svg_number(self.flip_y(cmd[2]))} "
+                    f"{format_svg_number(cmd[3])},{format_svg_number(self.flip_y(cmd[4]))} "
+                    f"{format_svg_number(cmd[5])},{format_svg_number(self.flip_y(cmd[6]))}"
                 )
             elif op == "Z":
                 parts.append("Z")
@@ -388,7 +401,11 @@ class SvgDocument:
         if has_stroke:
             stroke, stroke_opacity = rgba_to_svg(stroke_color)
             attribs["stroke"] = stroke
-            attribs["stroke-width"] = str(stroke_width)
+            attribs["stroke-width"] = format_svg_number(stroke_width)
+            if stroke_linecap:
+                attribs["stroke-linecap"] = stroke_linecap
+            if stroke_linejoin:
+                attribs["stroke-linejoin"] = stroke_linejoin
             if stroke_opacity is not None:
                 attribs["stroke-opacity"] = str(stroke_opacity)
 
