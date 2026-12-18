@@ -329,8 +329,6 @@ class HeatMap:
         rgba = rgba[::-1]
 
         img = Image.fromarray(rgba)
-        if (pw, ph) != (ncols, nrows):
-            img = img.resize((pw, ph), Image.NEAREST)
 
         wb = parent.windowBox
         clip_l = max(left, wb[0])
@@ -341,14 +339,23 @@ class HeatMap:
             return
 
         if (clip_l, clip_b, clip_r, clip_t) != (left, bottom, left + pw, bottom + ph):
-            src_left = clip_l - left
-            src_right = clip_r - left
-            src_top = ph - (clip_t - bottom)
-            src_bottom = ph - (clip_b - bottom)
+            src_left = max(0, min(ncols, math.floor((clip_l - left) * ncols / pw)))
+            src_right = max(0, min(ncols, math.ceil((clip_r - left) * ncols / pw)))
+            src_top = max(0, min(nrows, math.floor((bottom + ph - clip_t) * nrows / ph)))
+            src_bottom = max(0, min(nrows, math.ceil((bottom + ph - clip_b) * nrows / ph)))
+            if src_right <= src_left or src_bottom <= src_top:
+                return
             img = img.crop((src_left, src_top, src_right, src_bottom))
             left, bottom = clip_l, clip_b
 
-        self.img = shapes.ImageArray(np.asarray(img), left, bottom, batch=self.batch)
+        self.img = shapes.ImageArray(
+            np.asarray(img),
+            left,
+            bottom,
+            width=clip_r - clip_l,
+            height=clip_t - clip_b,
+            batch=self.batch,
+        )
         
     
     def addColorScale(self, parent, digits=64):

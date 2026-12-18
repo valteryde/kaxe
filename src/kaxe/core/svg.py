@@ -417,28 +417,40 @@ class SvgDocument:
         x: float,
         y: float,
         *,
+        width: Optional[float] = None,
+        height: Optional[float] = None,
         y_coord: str = "bottom",
         rotate: float = 0,
         rotate_center: Optional[tuple[float, float]] = None,
         clip_box: Optional[list] = None,
     ) -> None:
-        """Place an image; y is in kaxe coords (y-up). y_coord='bottom' or 'top'."""
+        """Place an image; y is in kaxe coords (y-up). y_coord='bottom' or 'top'.
+
+        ``width`` and ``height`` are the size on the page. They can be larger
+        than the bitmap, which is how a heatmap stays a small image.
+        """
         href = pil_to_data_uri(img)
+        width = img.width if width is None else width
+        height = img.height if height is None else height
         if y_coord == "top":
             svg_top = self.flip_y(y)
         else:
-            svg_top = self.flip_y(y) - img.height
+            svg_top = self.flip_y(y) - height
         attribs = {
             "x": str(x),
             "y": str(svg_top),
-            "width": str(img.width),
-            "height": str(img.height),
+            "width": format_svg_number(width),
+            "height": format_svg_number(height),
             "href": href,
             f"{{{XLINK_NS}}}href": href,
         }
         if rotate:
-            cx, cy = rotate_center or (x + img.width / 2, svg_top + img.height / 2)
+            cx, cy = rotate_center or (x + width / 2, svg_top + height / 2)
             attribs["transform"] = f"rotate({-rotate},{cx},{cy})"
+        # A bitmap smaller than its page box must stay blocky, matching the
+        # nearest-neighbor upsample the raster path still does.
+        if width != img.width or height != img.height:
+            attribs["image-rendering"] = "pixelated"
         el = ET.Element(
             f"{{{SVG_NS}}}image",
             {k: str(v) for k, v in attribs.items() if v is not None},

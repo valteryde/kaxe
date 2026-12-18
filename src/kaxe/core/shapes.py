@@ -380,29 +380,44 @@ class ImageShape(Shape):
 
 
 class ImageArrayShape(Shape):
-    def __init__(self, imarr:np.ndarray, x:int, y:int, batch:Batch=None):
+    def __init__(self, imarr:np.ndarray, x:int, y:int, batch:Batch=None, width=None, height=None):
         self.file = imarr
         self.x = x
         self.y = y
         if batch: batch.add(self)
         super().__init__()
         self.img = Image.fromarray(imarr)
+        # Display size can be larger than the bitmap. PDF then scales the
+        # sample grid instead of storing one pixel per screen pixel.
+        self.display_width = self.img.width if width is None else width
+        self.display_height = self.img.height if height is None else height
 
 
     def centerAlign(self): #rimlig sikker på det her kun virker for pillow
-        self.y -= self.img.height/2
-        self.x -= self.img.width/2
+        self.y -= self.display_height/2
+        self.x -= self.display_width/2
 
     
     def getBoundingBox(self):
-        return [self.img.width, self.img.height]
+        return [self.display_width, self.display_height]
 
 
     def drawPillow(self, surface):
-        return blitImageToSurface(surface, self.img, (self.x, flipHorizontal(surface, self.y)[0] - self.img.height))
+        img = self.img
+        width = max(int(round(self.display_width)), 1)
+        height = max(int(round(self.display_height)), 1)
+        if img.size != (width, height):
+            img = img.resize((width, height), Image.NEAREST)
+        return blitImageToSurface(surface, img, (self.x, flipHorizontal(surface, self.y)[0] - height))
 
     def drawSvg(self, doc: SvgDocument):
-        doc.add_image(self.img, self.x, self.y)
+        doc.add_image(
+            self.img,
+            self.x,
+            self.y,
+            width=self.display_width,
+            height=self.display_height,
+        )
 
 
 class Triangle(Shape):
