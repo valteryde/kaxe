@@ -262,7 +262,8 @@ class Bar(Window):
         filterednums = [i for i in numbers if i is not None]
         self.maxNumber = max(sum(filterednums), self.maxNumber)
         self.minNumber = min(sum(filterednums), self.minNumber)
-        self.maxNumberAmount = max(len(filterednums), self.maxNumberAmount)
+        # Colors follow series indices, even when a group skips a bar.
+        self.maxNumberAmount = max(len(numbers), self.maxNumberAmount)
         self.numberAmount += len(filterednums)
         self.bars.append([label, numbers])
 
@@ -414,9 +415,11 @@ class GroupBar(Bar):
                         rotate=self.getAttr('rotateLabel')
             )
 
+            numbers = [number for number in numbers if number is not None]
+            offset = (len(numbers) - 1) * barWidth / 2
             smallgap = self.getAttr('fontSize')*0.25
             if self.rotate:
-                text.push(-(text.width/2 + smallgap), -(len([i for i in numbers if i is not None])-1) * barWidth/2)
+                text.push(-(text.width/2 + smallgap), -offset)
 
                 if self.pushMarkers and numbers[0] > 0:
                     text.push(self.axis.get(min(numbers))[0] + text.width + 2 * smallgap, 0)
@@ -425,7 +428,7 @@ class GroupBar(Bar):
                     text.push(self.axis.get(min(numbers))[0], 0)
 
             else:
-                text.push( -((len([i for i in numbers if i is not None])-1) * barWidth/2), -(text.height/2 + smallgap))
+                text.push(-offset, -(text.height/2 + smallgap))
 
                 if self.pushMarkers and numbers[0] > 0:
                     text.push(0, self.axis.get(min(numbers))[1] + text.height + 2 * smallgap)
