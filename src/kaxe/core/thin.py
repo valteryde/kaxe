@@ -106,21 +106,8 @@ def _thin_max_points(n: int, max_points: int) -> List[int]:
     if n <= max_points:
         return list(range(n))
 
-    indices = np.linspace(0, n - 1, max_points, dtype=int)
-    kept = []
-    seen = set()
-    for idx in indices:
-        i = int(idx)
-        if i not in seen:
-            seen.add(i)
-            kept.append(i)
-
-    if kept[0] != 0:
-        kept.insert(0, 0)
-    if kept[-1] != n - 1:
-        kept.append(n - 1)
-
-    return kept
+    # With fewer samples than points, the indices are already distinct.
+    return np.linspace(0, n - 1, max_points, dtype=int).tolist()
 
 
 def _data_to_pixel(plot, x_val: float, y_val: float) -> Tuple[float, float]:
@@ -195,8 +182,9 @@ def thin_points(
         Keep points at least this far apart. Uses data coordinates by default;
         with ``space="pixel"``, distance is measured in screen pixels.
     max_points : int, optional
-        Cap the number of points via uniform index sampling (always keeps
-        first and last when possible).
+        Keep at most this many points, sampled uniformly by index.
+        Keep both endpoints when possible. With ``max_points=1``, keep
+        only the first valid point.
     space : str, optional
         ``"data"`` (default) or ``"pixel"``. Only affects ``min_distance``.
     plot : plot window, optional
