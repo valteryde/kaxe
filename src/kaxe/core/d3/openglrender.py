@@ -751,6 +751,9 @@ class OpenGLRender:
         self.triNoLight = TriangleArray()
 
         self._hud_fps = 0
+        self.overlayPadding = (0, 0, 0, 0)
+        self._defer_overlay = False
+        self._last_overlay_image = None
 
         self.objects3d = dict()
         
@@ -805,7 +808,10 @@ class OpenGLRender:
 
         with self.profiler.measure("overlay_crop"):
             if overlay_np.shape[1] > self.width or overlay_np.shape[0] > self.height:
-                overlay_np = overlay_np[:self.height, :self.width]
+                pad_left, _pad_bottom, _pad_right, pad_top = self.overlayPadding
+                y0 = min(max(pad_top, 0), max(overlay_np.shape[0] - self.height, 0))
+                x0 = min(max(pad_left, 0), max(overlay_np.shape[1] - self.width, 0))
+                overlay_np = overlay_np[y0:y0 + self.height, x0:x0 + self.width]
 
         with self.profiler.measure("overlay_resize"):
             if overlay_np.shape[1] != self.guiWidth or overlay_np.shape[0] != self.guiHeight:
@@ -868,7 +874,9 @@ class OpenGLRender:
         with self.profiler.measure("display_render"):
             display(self.triLight, self.triNoLight, self.backgroundColor)
 
-        if overlayImage is not None:
+        if self._defer_overlay:
+            self._last_overlay_image = overlayImage
+        elif overlayImage is not None:
             with self.profiler.measure("overlay_processing"):
                 overlay_np = self._overlay_to_numpy(overlayImage)
 
@@ -1151,13 +1159,32 @@ class OpenGLRender:
 
         glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo)
         reshape(self.width, self.height)
-        self.loop()
+        self.overlayPadding = (0, 0, 0, 0)
+        self._last_overlay_image = None
+        self._defer_overlay = True
+        try:
+            self.loop()
+        finally:
+            self._defer_overlay = False
         _resolve_offscreen_framebuffer(draw_fbo, resolve_fbo, self.width, self.height)
 
         glPixelStorei(GL_PACK_ALIGNMENT, 1)
         pixels = glReadPixels(0, 0, self.width, self.height, GL_RGBA, GL_UNSIGNED_BYTE)
         image = Image.frombytes("RGBA", (self.width, self.height), pixels)
         image = image.transpose(Image.FLIP_TOP_BOTTOM)
+
+        overlay_image = self._last_overlay_image
+        if overlay_image is not None:
+            if not isinstance(overlay_image, Image.Image):
+                overlay_image = Image.fromarray(overlay_image).convert("RGBA")
+            if overlay_image.size != (self.width, self.height):
+                pad_left, _pad_bottom, _pad_right, pad_top = self.overlayPadding
+                canvas = Image.new("RGBA", overlay_image.size, self.backgroundColor)
+                canvas.paste(image, (pad_left, pad_top))
+                canvas.alpha_composite(overlay_image)
+                image = canvas
+            else:
+                image.alpha_composite(overlay_image)
 
         _cleanup_offscreen_resources(resources)
         _release_sdl_window(window, gl_context)

@@ -12,7 +12,7 @@ from typing import Optional, Union
 import numpy as np
 from PIL import Image
 
-from ...core.helper import insideBox, getbbox
+from ...core.helper import insideBox
 from ...core.progress import make_progress_bar
 from ...core.window import Window, settings
 from ...core.svg import infer_format, is_file_path
@@ -276,7 +276,7 @@ class Plot3D(Plot3DAxesMixin, Window):
         
         # start guess
         self.render.SCL = self.getAttr('width') * 10
-        stepSize = 100
+        stepSize = max(1, min(100, self.getAttr('width') // 20))
 
         lines = [
             self.l1, 
@@ -294,6 +294,9 @@ class Plot3D(Plot3DAxesMixin, Window):
         ]
 
         for _ in range(1000):
+            if self.render.SCL <= stepSize:
+                self.render.SCL = 1
+                break
             self.render.SCL -= stepSize
 
             for line in lines:
@@ -458,6 +461,7 @@ class Plot3D(Plot3DAxesMixin, Window):
                 self.attrmap.setAttr('backgroundColor', (0, 0, 0, 0))
                 surface = self.__pillowPaint__()
 
+            self.render.overlayPadding = tuple(self.padding)
             return surface
 
         return overlay
@@ -485,7 +489,8 @@ class Plot3D(Plot3DAxesMixin, Window):
 
         self.__before__()
 
-        self.render.SCL -= 200
+        margin = min(200, self.render.SCL // 5)
+        self.render.SCL = max(1, self.render.SCL - margin)
 
         if not for_gui:
             self.__complete_gui_prep__()
@@ -510,7 +515,6 @@ class Plot3D(Plot3DAxesMixin, Window):
         self.render.showHud = False
 
         image = self.render.render(overlay)
-        image = image.crop(getbbox(image, self.backgroundColor))
         
         padding = self.getAttr('outerPadding')
         largeImage = Image.new(
